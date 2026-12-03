@@ -42,7 +42,7 @@
     "build": "tsc",
     "prepack": "tsc",
     "desktop": "tsc && electron desktop/main.mjs",
-    "desktop:dist": "tsc && electron-builder"
+    "desktop:dist": "tsc --noEmit && node desktop/build/bundle.mjs && electron-builder"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.132.1",
@@ -57,6 +57,7 @@
     "@types/ws": "^8.5.13",
     "electron": "^44.9.2",
     "electron-builder": "^26.15.3",
+    "esbuild": "^0.28.2",
     "tsx": "^4.19.0",
     "typescript": "^5.6.0"
   },

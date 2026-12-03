@@ -1,6 +1,6 @@
-// electron-builder afterPack: keep only the quickasr binary for the target
-// platform and arch. A pattern in `files` can't do it: its ${platform} is the
-// build machine's, not the target's.
+// electron-builder afterPack: of node_modules, keep only quickasr and its
+// binary for the target platform and arch. A pattern in `files` can't do it:
+// its ${platform} is the build machine's, not the target's.
 
 const { join } = require("node:path");
 const { targetKey, keepOnlyPlatformPackage } = require("./quickasr-pkg.cjs");

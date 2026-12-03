@@ -20,10 +20,15 @@ electronFuses:
   # Flipping fuses breaks the signature, and Apple Silicon kills an app without
   # one; unsigned builds (CI) need this ad-hoc one. Signed builds sign after.
   resetAdHocDarwinSignature: true
+# Chromium's own UI strings, about 1 MB per language: only the ones the app
+# is translated to.
+electronLanguages: [en, zh_CN, zh_TW]
 files:
   - package.json
   - desktop/*.{mjs,cjs}
-  - dist/**/*.js
+  # The server bundled with its dependencies (desktop/build/bundle.mjs).
+  - from: dist-desktop
+    to: dist
   - static/**
   - vendor/**
   - .env.example

@@ -39,9 +39,15 @@ function ensurePlatformPackage(key) {
   }
 }
 
-// In the packed app: keeps @quickasr/<key> only, and checks its binary is there.
+// In the packed app: of node_modules, keeps quickasr with @quickasr/<key> only
+// (the server is bundled with everything else it imports), and checks the
+// binary is there.
 function keepOnlyPlatformPackage(appDir, key) {
-  const dir = join(appDir, "node_modules", SCOPE);
+  const modules = join(appDir, "node_modules");
+  for (const name of existsSync(modules) ? readdirSync(modules) : []) {
+    if (name !== "quickasr" && name !== SCOPE) rmSync(join(modules, name), { recursive: true });
+  }
+  const dir = join(modules, SCOPE);
   const names = existsSync(dir) ? readdirSync(dir) : [];
   for (const name of names) if (name !== key) rmSync(join(dir, name), { recursive: true });
   // Linux and Windows builds load libggml from next to the binary, and fail
