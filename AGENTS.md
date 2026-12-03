@@ -35,6 +35,7 @@ Each has a comment at the site.
 - Desktop port: saved in `desktop.json` and reused, as the page's settings are in localStorage, per origin.
 - Desktop title bar: `TOOLBAR_HEIGHT` in `main.mjs` and the 46px of `body.desktop-titlebar #controls` change together; controls in the toolbar need `-webkit-app-region: no-drag`.
 - Desktop packaging: the app ships the server bundled by esbuild (`desktop/build/bundle.mjs` → `dist-desktop/`, packed as `dist/`), so a new entry point (like the MT worker) or a dependency that can't be bundled needs a line there; `npm run desktop` still runs the `tsc` output. `asar: false` (quickasr runs from `node_modules`, the MT worker loads WASM from disk); `files` is an allowlist (`.env` is in the repo root); `${platform}` in a pattern is the build machine's, so `desktop/build/` hooks fetch the target arch's `@quickasr/*` package and drop the rest of `node_modules`, one installer per arch.
+- Desktop signing: CI signs and notarizes the macOS app only when the `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID` and `APPLE_API_ISSUER` secrets are set, and otherwise builds it unsigned (forks); the release notes follow. Locally, `desktop:dist` signs with a Developer ID in the keychain and notarizes when the `APPLE_API_*` variables are set. A new binary in the app must run under the hardened runtime with `entitlements.mac.plist`.
 - Model IDs were last re-evaluated 2026-10 with measurements; confirm before bumping.
 
 ## Conventions

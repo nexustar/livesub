@@ -49,7 +49,9 @@ jobs:
           grep -q '"available":true' models.json
           curl -sf 127.0.0.1:1222/ | grep -q 'id="welcome"'
 
-  # Desktop installers, unsigned; released by desktop-release on a tag.
+  # Desktop installers; released by desktop-release on a tag. The macOS app is
+  # signed and notarized when the repo has the secrets below (a Developer ID
+  # Application certificate and an App Store Connect API key), else unsigned.
   desktop:
     needs: test
     strategy:
@@ -77,10 +79,38 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version --allow-same-version
 
+      # electron-builder signs with CSC_LINK (the .p12, base64) and notarizes
+      # when the APPLE_API_* variables are set; APPLE_API_KEY is a path, so
+      # the .p8 is written out. Only on macOS: on Windows CSC_LINK would sign
+      # the installer.
       - name: Build
-        run: npm run desktop:dist -- --publish never ${{ matrix.arch }}
+        run: |
+          if [ "$RUNNER_OS" = macOS ] && [ -n "$APPLE_CERTIFICATE" ]; then
+            export CSC_LINK="$APPLE_CERTIFICATE" CSC_KEY_PASSWORD="$APPLE_CERTIFICATE_PASSWORD"
+            printf '%s' "$APPLE_API_KEY_P8" > "$RUNNER_TEMP/AuthKey.p8"
+            export APPLE_API_KEY="$RUNNER_TEMP/AuthKey.p8"
+          else
+            unset APPLE_API_KEY_ID APPLE_API_ISSUER
+            export CSC_IDENTITY_AUTO_DISCOVERY=false
+          fi
+          npm run desktop:dist -- --publish never ${{ matrix.arch }}
         env:
-          CSC_IDENTITY_AUTO_DISCOVERY: false
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+
+      # Gatekeeper accepts it as a download, offline (the ticket is stapled).
+      - name: Check the signature
+        if: runner.os == 'macOS' && env.SIGNED == 'true'
+        run: |
+          app=$(echo release/mac*/LiveSub.app)
+          codesign --verify --deep --strict "$app"
+          spctl --assess --type execute -vv "$app"
+          xcrun stapler validate "$app"
+        env:
+          SIGNED: ${{ secrets.APPLE_CERTIFICATE != '' }}
 
       - uses: actions/upload-artifact@v4
         with:
@@ -125,7 +155,7 @@ jobs:
           esac
 
   # The desktop installers on a GitHub Release for the tag (a prerelease for
-  # vX.Y.Z-*). They are unsigned; the notes say how to open them anyway.
+  # vX.Y.Z-*). The notes say how to open the unsigned ones.
   desktop-release:
     needs: desktop
     if: startsWith(github.ref, 'refs/tags/v')
@@ -143,12 +173,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          SIGNED: ${{ secrets.APPLE_CERTIFICATE != '' }}
         run: |
-          cat > notes.md <<'NOTES'
-          Desktop app installers. They are not signed yet:
-
-          - **macOS** (Apple Silicon only): open the `.dmg`, drag LiveSub to Applications, then run
-            `xattr -cr /Applications/LiveSub.app` once, or macOS reports the app as damaged.
+          if [ "$SIGNED" = true ]; then
+            mac='- **macOS** (Apple Silicon only, signed and notarized): open the `.dmg` and drag LiveSub to Applications.'
+          else
+            mac='- **macOS** (Apple Silicon only, unsigned): open the `.dmg`, drag LiveSub to Applications, then run
+            `xattr -cr /Applications/LiveSub.app` once, or macOS reports the app as damaged.'
+          fi
+          { printf 'Desktop app installers:\n\n%s\n' "$mac"; cat <<'NOTES'; } > notes.md
           - **Windows**: SmartScreen warns about an unknown publisher; choose *More info* → *Run anyway*.
           - **Linux** (x86-64): `chmod +x LiveSub-*.AppImage`, then run it.
 

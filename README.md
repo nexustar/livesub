@@ -103,8 +103,9 @@ folder (**Settings → Open settings folder**; then **Restart server**
 beside it), and shares downloaded models with the command-line livesub.
 
 Download it from [Releases](https://github.com/nexustar/livesub/releases):
-macOS (Apple Silicon), Windows (x64) and Linux (x64 AppImage). The
-installers aren't signed yet; the release notes say how to open them. From
+macOS (Apple Silicon), Windows (x64) and Linux (x64 AppImage). The macOS
+app is signed and notarized; the Windows one isn't signed yet, and the
+release notes say how to open it. From
 a clone (see below), `npm run desktop` runs it and `npm run desktop:dist`
 builds an installer into `release/` (add `-- --x64` or `-- --arm64` for
 another arch).

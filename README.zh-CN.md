@@ -88,8 +88,8 @@ PipeWire 的 monitor。桌面版从自己的设置文件夹读取 `.env`（**设
 文件夹**，改完后点旁边的 **重启服务**），下载的模型和命令行版的 livesub 共用。
 
 从 [Releases](https://github.com/nexustar/livesub/releases) 下载：macOS（Apple
-Silicon）、Windows（x64）和 Linux（x64 AppImage）。安装包暂未签名，打开方法见
-Release 说明。克隆源码后（见下文），用 `npm run desktop` 运行，用
+Silicon）、Windows（x64）和 Linux（x64 AppImage）。macOS 版已签名并经过公证；
+Windows 版暂未签名，打开方法见 Release 说明。克隆源码后（见下文），用 `npm run desktop` 运行，用
 `npm run desktop:dist` 在 `release/` 中生成安装包（其他架构加 `-- --x64` 或
 `-- --arm64`）。
 
