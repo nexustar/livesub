@@ -784,6 +784,18 @@ const sentences = new Map();
 // target one of these.
 let prevSlotSid = null;
 
+// The pop-out's captions (see openPip): one card instead of the two zones,
+// the sentences in order with the newest at the bottom edge. New lines push
+// the text up and nothing ever moves down, which two cards whose heights
+// follow their text can't do in a window that holds nothing else.
+const flowEl = document.createElement("div");
+flowEl.id = "caption-flow";
+flowEl.innerHTML = '<div class="flow-clip"><div class="flow-list"></div></div>';
+const flowListEl = flowEl.querySelector(".flow-list");
+const flowItems = new Map();  // sid -> element
+let flowOpen = false;
+let flowFloor = -Infinity;    // sentences up to this sid are not (or no longer) shown
+
 function setStatus(msg, vars) {
   statusMsg = [msg, vars];
   statusEl.textContent = t(msg, vars);
@@ -902,6 +914,94 @@ function render() {
   latest = latest.trim();
   latestEl.textContent = latest;
   latestEl.hidden = latest === "";
+  renderFlow();
+}
+
+function flowItem(s) {
+  let el = flowItems.get(s.sid);
+  if (el) return el;
+  el = document.createElement("div");
+  el.className = "flow-item";
+  el.dataset.sid = String(s.sid);
+  el.innerHTML = '<div class="line transcript"></div><div class="line translation"></div>';
+  // In sid order: before the next higher one, or last.
+  let next = null;
+  let nextSid = Infinity;
+  for (const [sid, other] of flowItems) {
+    if (sid > s.sid && sid < nextSid) {
+      next = other;
+      nextSid = sid;
+    }
+  }
+  flowItems.set(s.sid, el);
+  flowListEl.insertBefore(el, next);
+  return el;
+}
+
+function renderFlow(animate = true) {
+  if (!flowOpen) return;
+  // Drop what has scrolled out of sight. The list hangs from the bottom
+  // edge, so taking items off its top moves nothing.
+  const hidden = flowListEl.offsetHeight - flowEl.clientHeight - 60;
+  for (let el = flowListEl.firstElementChild; el && flowListEl.childElementCount > 1; el = flowListEl.firstElementChild) {
+    if (el.offsetTop + el.offsetHeight > hidden) break;
+    if (el.dataset.sid) {
+      flowFloor = Math.max(flowFloor, Number(el.dataset.sid));
+      flowItems.delete(Number(el.dataset.sid));
+    }
+    el.remove();
+  }
+  const view = flowListEl.ownerDocument.defaultView;
+  const before = flowListEl.offsetHeight;
+  // Where the last push has got to, if it is still under way.
+  const shift = view ? new view.DOMMatrixReadOnly(view.getComputedStyle(flowListEl).transform).m42 : 0;
+  for (const [, s] of sentences) {
+    if (s.sid <= flowFloor) continue;
+    const src = s.src.trim();
+    const dst = s.dst.trim();
+    if (!src && !dst && !flowItems.has(s.sid)) continue;
+    const el = flowItem(s);
+    const [srcEl, dstEl] = el.children;
+    if (srcEl.textContent !== src) srcEl.textContent = src;
+    if (dstEl.textContent !== dst) dstEl.textContent = dst;
+    el.classList.toggle("done", s.promoted);
+  }
+  const grown = flowListEl.offsetHeight - before;
+  if (grown === 0) return;
+  // The new height lands at once; start from where the text was and let it
+  // travel (the transition is in the stylesheet).
+  flowListEl.style.transition = "none";
+  flowListEl.style.transform = animate ? `translateY(${shift + grown}px)` : "";
+  void flowListEl.offsetHeight;
+  flowListEl.style.transition = "";
+  flowListEl.style.transform = "";
+}
+
+// A new session numbers its sentences from the start again: what is shown
+// stays, cut loose from the sentence map.
+function retireFlow() {
+  for (const el of flowItems.values()) {
+    el.classList.add("done");
+    delete el.dataset.sid;
+  }
+  flowItems.clear();
+  flowFloor = -Infinity;
+}
+
+function clearFlow() {
+  flowListEl.replaceChildren();
+  flowItems.clear();
+  flowFloor = -Infinity;
+}
+
+// Tint a revised translation for a moment so the change is noticed.
+function flashRevised(el) {
+  el.classList.add("revised");
+  setTimeout(() => {
+    el.classList.remove("revised");
+    el.classList.add("revised-faded");
+    setTimeout(() => el.classList.remove("revised-faded"), 4000);
+  }, 1500);
 }
 
 // Promote a finalized sentence into the PREV zone. The sentence currently
@@ -987,14 +1087,12 @@ function applyPrevRevision(sid, text) {
   //     PREV by a newer sentence finalizing.
   // (3) Still in CURRENT zone — rare but possible if the revision races
   //     ahead of translation_done.
+  renderFlow();
+  const flowDst = flowItems.get(sid)?.querySelector(".translation");
+  if (flowOpen && flowDst) flashRevised(flowDst);
   if (prevSlotSid === sid) {
     prevTranslationEl.textContent = text.trim();
-    prevTranslationEl.classList.add("revised");
-    setTimeout(() => {
-      prevTranslationEl.classList.remove("revised");
-      prevTranslationEl.classList.add("revised-faded");
-      setTimeout(() => prevTranslationEl.classList.remove("revised-faded"), 4000);
-    }, 1500);
+    flashRevised(prevTranslationEl);
     return;
   }
   const item = historyEl.querySelector(`.history-item[data-sid="${sid}"]`);
@@ -1003,12 +1101,7 @@ function applyPrevRevision(sid, text) {
     if (dstEl) {
       dstEl.textContent = text.trim();
       pinHistory();
-      dstEl.classList.add("revised");
-      setTimeout(() => {
-        dstEl.classList.remove("revised");
-        dstEl.classList.add("revised-faded");
-        setTimeout(() => dstEl.classList.remove("revised-faded"), 4000);
-      }, 1500);
+      flashRevised(dstEl);
     }
     return;
   }
@@ -1408,6 +1501,7 @@ function retireSentences() {
   prevTranslationEl.textContent = "";
   prevSlotSid = null;
   sentences.clear();
+  retireFlow();
   for (const item of historyEl.querySelectorAll(".history-item[data-sid]")) {
     item.removeAttribute("data-sid");
   }
@@ -1477,6 +1571,7 @@ clearBtn.addEventListener("click", () => {
   historyEl.innerHTML = "";
   historyFollow = true;
   sentences.clear();
+  clearFlow();
   transcriptEl.textContent = "";
   translationEl.textContent = "";
   latestEl.textContent = "";
@@ -1491,12 +1586,13 @@ clearBtn.addEventListener("click", () => {
 
 // ---------- Pop-out captions (Document Picture-in-Picture) ----------
 
-// The caption stack node itself moves into the PiP window and back, so the
-// element references above stay valid. Chrome / Edge only.
+// While popped out, the caption stack is out of the page (its elements keep
+// being updated, so it is current when it comes back) and the window shows
+// #caption-flow, a node of this document moved there. Chrome / Edge only.
 const pipBtn = document.getElementById("pip");
 const pipNoteEl = document.getElementById("pip-note");
 const captionStackEl = document.getElementById("caption-stack");
-// Mirrored to the PiP body (welcome-shown / settings-open would hide the stack).
+// Mirrored to the PiP body, for the caption text's CSS.
 const PIP_BODY_CLASSES = ["font-large", "debug-mode"];
 let pipWindow = null;
 
@@ -1544,13 +1640,23 @@ async function openPip() {
   win.document.title = "LiveSub";
   pipWindow = win;
   syncPipBody();
-  win.document.body.append(captionStackEl);
+  // The two-zone stack leaves the page; the window gets the one-card flow,
+  // starting with the last few sentences.
+  captionStackEl.remove();
+  win.document.body.append(flowEl);
+  const sids = [...sentences.keys()].sort((a, b) => a - b);
+  flowFloor = sids.length > 6 ? sids[sids.length - 7] : -Infinity;
+  flowOpen = true;
+  renderFlow(false);
   pipNoteEl.hidden = false;
   pipBtn.classList.add("active");
   // Closed from its own button, or the opener navigated away.
   win.addEventListener("pagehide", () => {
     if (pipWindow !== win) return;
     pipWindow = null;
+    flowOpen = false;
+    flowEl.remove();
+    clearFlow();
     pipNoteEl.before(captionStackEl);
     pipNoteEl.hidden = true;
     pipBtn.classList.remove("active");

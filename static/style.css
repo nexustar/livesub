@@ -705,7 +705,58 @@ body[data-translate-backend="none"] .history-item .src {
 #click-through-row[hidden] { display: none; }
 #click-through-row input { accent-color: #2563eb; margin: 0; }
 
-/* Desktop app's overlay: frameless and transparent, so the cards float over
+/* The pop-out's captions: one card that fills the window, the sentences
+   hanging from its bottom edge. app.js starts each push from where the text
+   was; the transition here carries it up. */
+#caption-flow {
+  flex: 1 1 auto;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  background: #0c111c;
+}
+.flow-clip {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  /* Text leaving at the top fades out instead of being cut mid-line. */
+  -webkit-mask-image: linear-gradient(180deg, transparent 4px, #000 30px);
+  mask-image: linear-gradient(180deg, transparent 4px, #000 30px);
+}
+.flow-list {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 0 16px 14px;
+  transition: transform 240ms ease-out;
+}
+.flow-item { padding-top: 12px; }
+/* No reserved line: a sentence takes room as its text arrives. */
+.flow-item .transcript { min-height: 0; margin-bottom: 4px; transition: opacity 300ms; }
+.flow-item .translation { min-height: 0; transition: color 300ms; }
+.flow-item.done .transcript { opacity: 0.65; }
+.flow-item.done .translation { color: #aaa; }
+/* As in the PREV zone, without its padding: a taller line would push the text. */
+.flow-item .translation.revised {
+  background-color: rgba(37, 99, 235, 0.55);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.55);
+  border-radius: 2px;
+  color: #fff;
+  transition: none;
+}
+.flow-item .translation.revised-faded {
+  background-color: rgba(37, 99, 235, 0.18);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
+  border-radius: 2px;
+  color: #fff;
+  transition: background-color 1000ms ease-out, box-shadow 1000ms ease-out, color 1000ms ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .flow-list { transition: none; }
+}
+
+/* Desktop app's overlay: frameless and transparent, so the card floats over
    what's below; dragging anywhere moves the window. */
 html:has(> body.overlay),
 body.overlay { background: transparent; }
@@ -713,28 +764,16 @@ body.overlay {
   -webkit-app-region: drag;
   user-select: none;
 }
-/* The close button comes before the stack (app.js), so margin-top: auto
-   puts both at the bottom and the button rides on the cards' top-right
-   corner however tall the window is. */
-body.overlay #caption-stack {
+body.overlay #caption-flow {
+  background: rgba(12, 17, 28, 0.78);
   border-radius: 10px;
-  margin: 0;
-}
-body.overlay .caption-zone.live { background: rgba(12, 17, 28, 0.78); border-bottom: 0; }
-body.overlay .caption-zone.prev { background: rgba(10, 13, 18, 0.66); border-bottom: 0; }
-body.overlay .caption-zone.prev.entering { animation-name: prev-shift-in-overlay; }
-@keyframes prev-shift-in-overlay {
-  from { transform: translateY(100%); background: rgba(12, 17, 28, 0.78); }
-  to { transform: translateY(0); background: rgba(10, 13, 18, 0.66); }
 }
 body.overlay .overlay-close {
   -webkit-app-region: no-drag;
-  position: relative;
+  position: absolute;
+  top: 6px;
+  right: 6px;
   z-index: 3;
-  flex: 0 0 auto;
-  align-self: flex-end;
-  /* Overlaps the stack instead of taking a row above it. */
-  margin: auto 6px -28px 0;
   height: 22px;
   padding: 0 7px;
   font-size: 12px;
@@ -743,8 +782,6 @@ body.overlay .overlay-close {
   transition: opacity 150ms;
 }
 body.overlay:hover .overlay-close { opacity: 1; }
-/* The LIVE badge sits under the button when there's no previous card. */
-body.overlay:hover .caption-zone.live::before { opacity: 0; }
 /* Clicks pass through then: the button would only tease. */
 body.overlay.click-through .overlay-close { display: none; }
 
@@ -935,16 +972,21 @@ body.welcome-shown #caption-stack { display: none; }
   #vu { width: 50px; height: 6px; }
   .caption-zone { padding: 9px 14px; background: transparent; }
   .caption-zone.live::before { display: none; }
-  /* Override both the default and the Large-mode font sizes — these are
-     more specific than `body.font-large` by source order (defined later). */
-  .transcript,
-  body.font-large .transcript { font-size: 13px; margin-bottom: 4px; }
-  .translation,
-  body.font-large .translation { font-size: 20px; }
+  /* Override both the default and the Large-mode font sizes. The zones
+     only: a pop-out made short is asking for fewer lines, not smaller ones. */
+  .caption-zone .transcript,
+  body.font-large .caption-zone .transcript { font-size: 13px; margin-bottom: 4px; }
+  .caption-zone .translation,
+  body.font-large .caption-zone .translation { font-size: 20px; }
   #settings-panel { padding: 6px 8px; }
   .settings-form { padding: 2px 10px 10px; }
   .settings-tabs { margin-bottom: 8px; }
   .settings-tab { gap: 8px 10px; }
+}
+
+/* A pop-out squeezed to a strip: the translation alone. */
+@media (max-height: 100px) {
+  .flow-item .transcript { display: none; }
 }
 
 /* ───────── Responsive: narrow width ───────── */
