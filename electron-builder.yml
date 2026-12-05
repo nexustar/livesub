@@ -38,14 +38,29 @@ beforePack: desktop/build/before-pack.cjs
 afterPack: desktop/build/after-pack.cjs
 mac:
   target: dmg
-  category: public.app-category.productivity
-  icon: static/icon-512.png
+  category: public.app-category.reference
+  # 1024 px (logo.svg rendered): the App Store needs the 512pt @2x size.
+  icon: desktop/build/icon.png
   hardenedRuntime: true
   entitlements: desktop/build/entitlements.mac.plist
   entitlementsInherit: desktop/build/entitlements.mac.plist
   extendInfo:
     NSMicrophoneUsageDescription: LiveSub captions what the microphone hears.
     NSAudioCaptureUsageDescription: LiveSub captions the sound this computer plays.
+# Mac App Store (electron-builder --mac mas, or mas-dev to try the sandbox
+# locally). Not built by CI yet.
+mas:
+  hardenedRuntime: false
+  entitlements: desktop/build/entitlements.mas.plist
+  entitlementsInherit: desktop/build/entitlements.mas.inherit.plist
+  # Not in the repo: download it from the Apple Developer site.
+  provisioningProfile: desktop/build/mas.provisionprofile
+  # Only HTTPS and the OS's own crypto: exempt from export documentation, and
+  # App Store Connect stops asking on every upload.
+  extendInfo:
+    ITSAppUsesNonExemptEncryption: false
+masDev:
+  provisioningProfile: desktop/build/mas-dev.provisionprofile
 win:
   target: nsis
   icon: static/icon-512.png

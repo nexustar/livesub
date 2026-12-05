@@ -6,7 +6,7 @@ const { join } = require("node:path");
 const { targetKey, keepOnlyPlatformPackage } = require("./quickasr-pkg.cjs");
 
 exports.default = async ({ appOutDir, electronPlatformName, arch, packager }) => {
-  const app = electronPlatformName === "darwin"
+  const app = electronPlatformName === "darwin" || electronPlatformName === "mas"
     ? join(appOutDir, `${packager.appInfo.productFilename}.app`, "Contents", "Resources", "app")
     : join(appOutDir, "resources", "app");
   keepOnlyPlatformPackage(app, targetKey(electronPlatformName, arch));
