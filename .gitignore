@@ -4,3 +4,4 @@ dist-desktop/
 *.tsbuildinfo
 .env
 release/
+*.provisionprofile
