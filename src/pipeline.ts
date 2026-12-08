@@ -34,6 +34,12 @@ import {
   GEMINI_INTERIM_FLUSH_SEC,
   GEMINI_INTERIM_HOLDBACK_CHARS,
   HISTORY_PAIRS,
+  LIVE_TRANSLATE_MODEL,
+  LIVE_TR_DRAIN_SEC,
+  LIVE_TR_QUIET_PEAK,
+  LIVE_TR_ROTATE_FORCE_SEC,
+  LIVE_TR_WINDOW_SEC,
+  LIVE_TR_SENTENCE_MAX_CHARS,
   OPENAI_API_KEY,
   OPENAI_REALTIME_MODEL,
   PARTIAL_HARD_FLOOR_SEC,
@@ -184,6 +190,118 @@ function connectWs(url: string, headers: Record<string, string>): Promise<WebSoc
   });
 }
 
+// live.connect doesn't settle when the server closes during setup (a bad key,
+// or "1011 You exceeded your current quota" with too many concurrent sessions
+// on the project, ~6 in 2026-12): race it against the close callback and a timeout so the worker
+// can report and retry instead of hanging.
+async function connectLive(
+  gemini: GoogleGenAI,
+  model: string,
+  config: Record<string, unknown>,
+  // Every message, then null once the session has closed.
+  onMessage: (m: LiveServerMessage | null) => void,
+): Promise<{ session: Session; close: () => void; closeError: () => Error | null }> {
+  let opened = false;
+  // An abnormal close of the open session (quota: 1011), so the worker can
+  // back off instead of reopening in a tight loop.
+  let closeErr: Error | null = null;
+  let closing = false;
+  let fail!: (e: Error) => void;
+  const failP = new Promise<never>((_, rej) => (fail = rej));
+  let timer: NodeJS.Timeout | undefined;
+  const timeoutP = new Promise<never>((_, rej) => {
+    timer = setTimeout(() => rej(new Error(`${model}: setup timed out`)), 15000);
+  });
+  const connectP = gemini.live.connect({
+    model,
+    config,
+    callbacks: {
+      onopen: () => {},
+      onmessage: (m: LiveServerMessage) => onMessage(m),
+      onerror: (e) => {
+        if (!opened) return fail(new Error(`${model}: ${e.message ?? String(e)}`));
+        log.exception("gemini live: error", e);
+        onMessage(null);
+      },
+      onclose: (e) => {
+        if (!opened) return fail(new Error(`${model}: closed during setup (${e.code} ${e.reason})`));
+        if (!closing && e.code !== 1000) {
+          closeErr = new Error(`${model}: closed (${e.code} ${e.reason})`);
+          log.warning(closeErr.message);
+        }
+        onMessage(null);
+      },
+    },
+  });
+  // Connected after we gave up: don't leak the session.
+  let gaveUp = false;
+  void connectP.then(
+    (s) => {
+      if (gaveUp) s.close();
+    },
+    () => {},
+  );
+  try {
+    let session: Session;
+    try {
+      session = await Promise.race([connectP, failP, timeoutP]);
+    } catch (e) {
+      gaveUp = true;
+      throw e;
+    }
+    opened = true;
+    const close = () => {
+      closing = true;
+      try {
+        session.close();
+      } catch {
+        /* ignore */
+      }
+    };
+    return { session, close, closeError: () => closeErr };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Gemini Live writes Japanese and Chinese with spaces between words ("お 願い
+// し ます 。"). Drop whitespace between two such characters; Korean and Latin
+// keep theirs. Streaming: trailing whitespace waits for the next chunk.
+const CJ_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\u3000-\u303f\uff00-\uffef\u30fc]/u;
+class CjSpaceJoiner {
+  private prev = "";
+  private ws = "";
+  push(text: string): string {
+    let out = "";
+    for (const ch of text) {
+      if (/\s/u.test(ch)) {
+        this.ws += ch;
+        continue;
+      }
+      if (this.ws && !(CJ_CHAR.test(this.prev) && CJ_CHAR.test(ch))) out += this.ws;
+      this.ws = "";
+      out += ch;
+      this.prev = ch;
+    }
+    return out;
+  }
+}
+
+// translationConfig.targetLanguageCode for the free-text target language
+// field; null when it can't be mapped.
+export function liveTranslateTarget(targetLang: string): string | null {
+  const code = mtLangCode(targetLang);
+  if (code === "zh-Hans") return "zh-CN";
+  if (code === "zh-Hant") return "zh-TW";
+  if (code) return code;
+  const t = targetLang.trim();
+  return /^[a-z]{2,3}(-[a-z0-9]{2,8})*$/iu.test(t) ? t : null;
+}
+
+// A sentence end (a run of 。！？!? or a final-looking period, with closing
+// quotes) in streamed translation text.
+const SENTENCE_END = /(?:[。！？!?]+|\.(?=\s|$))[」』"'”’）)]*/gu;
+
 type WsOut = Record<string, unknown>;
 type Metrics = { firstChunkAt: number | null };
 type PartialHandle = { done: boolean; ac: AbortController };
@@ -253,6 +371,13 @@ export class Pipeline {
   private readonly mtTarget: string | null = null;
   private readonly mtEngines = new Map<string, MtEngine>();
   private readonly mtWarned = new Set<string>();
+  // gemini-live translation, routed to sids as it streams in (see
+  // onLiveTranslation): per-sid text and rev, the oldest sid still taking
+  // text, and finals waiting for their sid to close.
+  private readonly liveTr = new Map<number, { rev: number; text: string }>();
+  private liveTrSid = 0;
+  private readonly liveTrWaiters = new Map<number, (text: string) => void>();
+  private readonly liveTrClosed = new Map<number, string>();
 
   constructor(opts: PipelineOpts) {
     this.clientWs = opts.clientWs;
@@ -337,19 +462,29 @@ export class Pipeline {
       } else if (this.asrBackend === "qwen-cloud") {
         await this.dashscopeAsrWorker();
       } else {
-        // Gemini transcribe-live: sessions cap at ~10 min; reopen on go_away,
-        // a final, turn_complete, or error until the client hangs up.
+        // Gemini Live: sessions are time-capped; reopen on go_away, a final,
+        // turn_complete, or error until the client hangs up. Back off when
+        // opening fails (quota), and tell the client once it keeps failing.
+        let failures = 0;
         while (!this.stopRequested) {
+          const startedAt = monotonic();
           try {
-            await this.runOneAsrSession();
+            if (this.asrBackend === "gemini-translate") await this.runOneLiveTranslateSession();
+            else await this.runOneAsrSession();
+            failures = 0;
           } catch (e) {
+            // A session that ran a while before failing isn't a failure to open.
+            failures = monotonic() - startedAt > 30 ? 1 : failures + 1;
             log.exception("ASR session crashed; will reopen", e);
-            await sleep(0.5);
+            if (failures === 3) await this.safeSendJson({ type: "error", message: e instanceof Error ? e.message : String(e) });
+            await sleep(Math.min(8, 0.5 * 2 ** (failures - 1)));
           }
         }
       }
     } finally {
       await this.finalizePendingSentence();
+      // Sentences still waiting for gemini-live text get what they have.
+      while (this.liveTrSid < this.nextSid) await this.closeLiveTr(this.liveTrSid);
       this.sentenceQueue.put(null);
       log.info(`ASR worker exiting (chunks=${this.statsChunks} bytes=${this.statsBytes})`);
     }
@@ -948,23 +1083,16 @@ export class Pipeline {
     if (src && src !== "auto") transcriptionCfg.languageCodes = [SOURCE_LANG_ISO[src] ?? src];
     const vocab = this.buildGeminiVocabulary();
     if (vocab.length) transcriptionCfg.customVocabulary = vocab;
-    const session: Session = await this.gemini.live.connect({
-      model: ASR_MODEL,
-      callbacks: {
-        onopen: () => {},
-        onmessage: (m: LiveServerMessage) => msgQueue.put(m),
-        onerror: (e) => {
-          log.exception("gemini live: error", e);
-          msgQueue.put(null);
-        },
-        onclose: () => msgQueue.put(null),
-      },
-      config: {
+    const { session, close, closeError } = await connectLive(
+      this.gemini,
+      ASR_MODEL,
+      {
         responseModalities: [Modality.TEXT],
         inputAudioTranscription: transcriptionCfg,
         realtimeInputConfig: { automaticActivityDetection: { disabled: true } },
       },
-    });
+      (m) => msgQueue.put(m),
+    );
     log.info(`ASR session opened (transcribe-live, langs=${JSON.stringify(transcriptionCfg.languageCodes ?? "auto")} vocab=${vocab.length})`);
     await this.safeSendJson({ type: "asr_session", state: "open" });
     session.sendRealtimeInput({ activityStart: {} });
@@ -1003,13 +1131,14 @@ export class Pipeline {
     let interimConsumed = 0;
     let lastInterim = "";
     let lastInterimAt = 0;
+    const joiner = new CjSpaceJoiner();
 
     // Forward the held-back tail (idle hypothesis / session ending).
     const flushTail = async (): Promise<void> => {
       if (interimConsumed < lastInterim.length) {
         const delta = lastInterim.slice(interimConsumed);
         interimConsumed = lastInterim.length;
-        await this.onTranscriptText(delta);
+        await this.onTranscriptText(joiner.push(delta));
       }
     };
 
@@ -1053,13 +1182,16 @@ export class Pipeline {
         }
         const interim = sc.interimInputTranscription?.text;
         if (interim) {
+          // The idle clock restarts only on new text: an unchanged hypothesis
+          // is resent every ~0.5 s through silence, which kept the held-back
+          // tail from ever flushing until the next speech.
+          if (interim !== lastInterim) lastInterimAt = monotonic();
           lastInterim = interim;
-          lastInterimAt = monotonic();
           const target = interim.length - GEMINI_INTERIM_HOLDBACK_CHARS;
           if (target > interimConsumed) {
             const delta = interim.slice(interimConsumed, target);
             interimConsumed = target;
-            await this.onTranscriptText(delta);
+            await this.onTranscriptText(joiner.push(delta));
           }
         }
         if (sc.turnComplete) {
@@ -1080,14 +1212,240 @@ export class Pipeline {
       raceErr = e;
     }
     ac.abort();
-    try {
-      session.close();
-    } catch {
-      /* ignore */
-    }
+    close();
     msgQueue.put(null);
     await Promise.allSettled([feedP, recvP]);
     if (raceErr) throw raceErr;
+    const closeErr = closeError();
+    if (closeErr) throw closeErr;
+  }
+
+  // ----- Gemini Live Translate backend (gemini-4-live-translate) -----
+
+  // One session yields the source transcript (inputTranscription) and its
+  // translation (outputTranscription), both appended in ~1 s pieces, the
+  // translation ~0.2 s behind. The source language is detected by the model
+  // (no field for it), and the spoken translation is billed but discarded.
+  // A session alone ran 30 min uncut (2026-12). On go_away the next session
+  // opens alongside, audio moves to it at a quiet chunk, and the old one has
+  // LIVE_TR_DRAIN_SEC to deliver the text for the audio it already has, so
+  // the captions don't stop. (With ~6 Live sessions on the project the
+  // server cuts sessions with "1011 You exceeded your current quota" and
+  // refuses new ones for 10-40 s; nothing here avoids that.)
+  private async runOneLiveTranslateSession(): Promise<void> {
+    if (!this.gemini) throw new Error("gemini client not configured");
+    const gemini = this.gemini;
+    const target = liveTranslateTarget(this.targetLang);
+    if (!target) throw new Error(`no language code for ${JSON.stringify(this.targetLang)}`);
+    const useTranslation = this.translateBackend === "gemini-live";
+    type Conn = { id: number; session: Session; close: () => void; closeError: () => Error | null; openedAt: number };
+    // Messages of every open session, tagged; null ends the run.
+    const events = new AsyncQueue<{ id: number; m: LiveServerMessage | null } | null>();
+    let ids = 0;
+    const open = async (): Promise<Conn> => {
+      const id = ++ids;
+      const conn = await connectLive(
+        gemini,
+        LIVE_TRANSLATE_MODEL,
+        {
+          responseModalities: [Modality.AUDIO],
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          translationConfig: { targetLanguageCode: target },
+        },
+        (m) => events.put({ id, m }),
+      );
+      log.info(`ASR session opened (live-translate, target=${target}, translation ${useTranslation ? "used" : "discarded"})`);
+      await this.safeSendJson({ type: "asr_session", state: "open" });
+      return { id, ...conn, openedAt: monotonic() };
+    };
+    let cur = await open();
+    let next: Conn | null = null;
+    let opening = false;
+    let rotateAt = Infinity;
+    const draining = new Set<Conn>();
+
+    const ac = new AbortController();
+    const meter = new AudioMeter();
+    const feed = async (): Promise<void> => {
+      if (this.asrStartedAt === 0) this.asrStartedAt = monotonic();
+      for (;;) {
+        let chunk: Buffer | null;
+        try {
+          chunk = await this.audioQueue.get(ac.signal);
+        } catch {
+          return;
+        }
+        if (chunk === null) return;
+        this.statsChunks += 1;
+        this.statsBytes += chunk.length;
+        this.chunksFedToAsr += 1;
+        const peak = chunkPeak(chunk);
+        const stats = meter.add(peak);
+        if (stats) await this.safeSendJson({ type: "audio_stats", peak: stats.peak, chunks_per_sec: stats.chunksPerSec });
+        if (this.isStatsSample()) this.perfLogCloud("gemini");
+        const now = monotonic();
+        if (!next && !opening && now >= rotateAt) {
+          opening = true;
+          open().then(
+            (c) => {
+              opening = false;
+              if (ac.signal.aborted) c.close();
+              else next = c;
+            },
+            (e) => {
+              opening = false;
+              rotateAt = monotonic() + 15;
+              log.warning(`live-translate: opening the next session failed: ${e instanceof Error ? e.message : String(e)}`);
+            },
+          );
+        }
+        if (next && (peak < LIVE_TR_QUIET_PEAK || now >= rotateAt + LIVE_TR_ROTATE_FORCE_SEC)) {
+          const old = cur;
+          cur = next;
+          next = null;
+          rotateAt = Infinity;
+          log.info(`live-translate: moved to the next session after ${(now - old.openedAt).toFixed(0)} s (peak ${peak})`);
+          draining.add(old);
+          setTimeout(() => {
+            draining.delete(old);
+            old.close();
+          }, LIVE_TR_DRAIN_SEC * 1000);
+        }
+        cur.session.sendRealtimeInput({ audio: { data: chunk.toString("base64"), mimeType: "audio/pcm;rate=16000" } });
+      }
+    };
+
+    const srcJoiner = new CjSpaceJoiner();
+    const trJoiner = new CjSpaceJoiner();
+    const recv = async (): Promise<void> => {
+      let pending = events.get();
+      for (;;) {
+        const winner = await Promise.race([pending, sleep(0.5).then(() => RECV_TICK)]);
+        if (winner === RECV_TICK) {
+          if (useTranslation) await this.sweepLiveTr();
+          continue;
+        }
+        pending = events.get();
+        const ev = winner as { id: number; m: LiveServerMessage | null } | null;
+        if (ev === null) return;
+        const { id, m } = ev;
+        if (m === null) {
+          // The current session closing ends the run (the worker reopens);
+          // a drained one closing is expected, a spare one is just dropped.
+          if (id === cur.id) return;
+          if (next?.id === id) next = null;
+          continue;
+        }
+        if (m.goAway) {
+          log.info(`go_away time_left=${m.goAway.timeLeft}; moving to a new session`);
+          await this.safeSendJson({ type: "asr_session", state: "go_away" });
+          if (id === cur.id) rotateAt = monotonic();
+          continue;
+        }
+        const sc = m.serverContent;
+        if (!sc) continue;
+        const src = sc.inputTranscription?.text;
+        if (src) await this.onTranscriptText(srcJoiner.push(src));
+        const tr = sc.outputTranscription?.text;
+        if (tr && useTranslation) await this.onLiveTranslation(trJoiner.push(tr));
+      }
+    };
+
+    const feedP = feed();
+    const recvP = recv();
+    let raceErr: unknown = null;
+    try {
+      await Promise.race([feedP, recvP]);
+    } catch (e) {
+      raceErr = e;
+    }
+    ac.abort();
+    for (const c of [cur, next, ...draining]) c?.close();
+    events.put(null);
+    await Promise.allSettled([feedP, recvP]);
+    if (raceErr) throw raceErr;
+    const closeErr = cur.closeError();
+    if (closeErr) throw closeErr;
+  }
+
+  // Route streamed translation to sentences by time. The model emits source
+  // and translation in ~1 s frames; a source sentence end is followed by the
+  // translation's sentence end in the same frame (69%, 0.1-0.4 s later) or
+  // the next (24%). So text goes to the oldest open sentence (liveTrSid), and
+  // once that sentence's source has been cut, the first sentence end in the
+  // translation closes it; LIVE_TR_WINDOW_SEC after the cut it closes
+  // anyway. Each close is tied to its own cut, so a miss stays local.
+  // Replaying recorded sessions, 10% of sentences scored as shifted by one
+  // (Han characters shared with a neighbour's translation over their own);
+  // counting sentence ends to match the source's scored 22%, as it drifted
+  // until a pause.
+  private async onLiveTranslation(text: string): Promise<void> {
+    await this.sweepLiveTr();
+    let rest = text;
+    while (rest) {
+      const sid = this.liveTrSid;
+      const ends = sid < this.nextSid ? [...rest.matchAll(SENTENCE_END)] : [];
+      if (!ends.length) {
+        await this.appendLiveTr(sid, rest);
+        break;
+      }
+      const end = ends[0].index + ends[0][0].length;
+      await this.appendLiveTr(sid, rest.slice(0, end));
+      await this.closeLiveTr(sid);
+      rest = rest.slice(end);
+      await this.sweepLiveTr();
+    }
+  }
+
+  private async appendLiveTr(sid: number, text: string): Promise<void> {
+    let e = this.liveTr.get(sid);
+    if (!e) {
+      text = text.replace(/^\s+/u, "");
+      if (!text) return;
+      e = { rev: this.nextRev(), text: "" };
+      this.liveTr.set(sid, e);
+      await this.safeSendJson({ type: "translation_revision", sid, rev: e.rev });
+    }
+    if (!text) return;
+    e.text += text;
+    await this.safeSendJson({ type: "translation", sid, rev: e.rev, text });
+  }
+
+  private async closeLiveTr(sid: number): Promise<void> {
+    let e = this.liveTr.get(sid);
+    if (!e) {
+      e = { rev: this.nextRev(), text: "" };
+      await this.safeSendJson({ type: "translation_revision", sid, rev: e.rev });
+    }
+    this.liveTr.delete(sid);
+    this.liveTrSid = sid + 1;
+    await this.safeSendJson({ type: "translation_done", sid, rev: e.rev, final: true, ok: true });
+    const text = e.text.trim();
+    const waiter = this.liveTrWaiters.get(sid);
+    if (waiter) {
+      this.liveTrWaiters.delete(sid);
+      waiter(text);
+    } else {
+      this.liveTrClosed.set(sid, text);
+    }
+  }
+
+  // Close cut sentences whose window is over (see onLiveTranslation).
+  private async sweepLiveTr(): Promise<void> {
+    const now = monotonic();
+    while (this.liveTrSid < this.nextSid && now - (this.dispatchedAt.get(this.liveTrSid) ?? 0) > LIVE_TR_WINDOW_SEC) {
+      await this.closeLiveTr(this.liveTrSid);
+    }
+  }
+
+  private waitLiveTr(sid: number): Promise<string> {
+    const done = this.liveTrClosed.get(sid);
+    if (done !== undefined) {
+      this.liveTrClosed.delete(sid);
+      return Promise.resolve(done);
+    }
+    return new Promise((resolve) => this.liveTrWaiters.set(sid, resolve));
   }
 
   // ----- transcript accumulation + sentence boundary detection -----
@@ -1125,7 +1483,16 @@ export class Pipeline {
     }
     this.lastChunkTime = now;
     // No boundary yet: live partial translation (anthropic/openai backends).
-    if (!(await this.cutSentence(false))) await this.maybeTriggerPartial();
+    const sid = this.nextSid;
+    if (!(await this.cutSentence(true))) {
+      await this.maybeTriggerPartial();
+      return;
+    }
+    // The chunk that held the boundary went to the old line; cutSentence
+    // trimmed that line to the sentence, and what followed the boundary
+    // starts the new one.
+    const rest = this.sentenceBuffer.replace(/^\s+/u, "");
+    if (this.nextSid !== sid && rest) await this.safeSendJson({ type: "transcript_replace", sid: this.nextSid, text: rest });
   }
 
   // Committed text plus a provisional tail (qwen --stream-json). Sentence
@@ -1173,8 +1540,13 @@ export class Pipeline {
         return true;
       }
     }
+    // gemini-live translation closes a sentence at a sentence end in the
+    // translation, so a source cut anywhere else leaves the split to the
+    // time window: no soft cut, and a longer length cap.
+    const liveTr = this.translateBackend === "gemini-live";
+    const maxChars = liveTr ? LIVE_TR_SENTENCE_MAX_CHARS : SENTENCE_MAX_CHARS;
     // 2) soft-punctuation cut once the buffer is long enough.
-    if (this.sentenceBuffer.length >= SOFT_CUT_THRESHOLD) {
+    if (!liveTr && this.sentenceBuffer.length >= SOFT_CUT_THRESHOLD) {
       idx = findLastPunct(this.sentenceBuffer, true);
       if (idx >= 0) {
         const sentence = this.sentenceBuffer.slice(0, idx + 1).trim();
@@ -1186,11 +1558,11 @@ export class Pipeline {
       }
     }
     // 3) length fallback — hard cap buffer growth.
-    if (this.sentenceBuffer.length >= SENTENCE_MAX_CHARS) {
-      let cut = this.sentenceBuffer.lastIndexOf(" ", SENTENCE_MAX_CHARS - 1);
+    if (this.sentenceBuffer.length >= maxChars) {
+      let cut = this.sentenceBuffer.lastIndexOf(" ", maxChars - 1);
       // cut <= 0 (not just < 0): a lone space at position 0 would slice [:0]
       // and dispatch nothing, stalling. Cut at the cap instead.
-      if (cut <= 0) cut = SENTENCE_MAX_CHARS;
+      if (cut <= 0) cut = maxChars;
       const sentence = this.sentenceBuffer.slice(0, cut).trim();
       this.sentenceBuffer = this.sentenceBuffer.slice(cut);
       if (sentence) await dispatch(sentence);
@@ -1361,6 +1733,8 @@ export class Pipeline {
   }
 
   private async translateFinal(sid: number, rev: number, sentence: string, concurrent: boolean): Promise<string> {
+    // The gemini-translate session streams it (onLiveTranslation).
+    if (this.translateBackend === "gemini-live") return await this.waitLiveTr(sid);
     // Passthrough: mirror the source as translation so the rest of the pipeline
     // (revision / translation / done events, promoteToPrev, history) is unchanged.
     if (this.translateBackend === "none") {

@@ -55,6 +55,9 @@ export const GEMINI_API_KEY = env("GEMINI_API_KEY");
 // transcribed nothing (VAD on) or garbage (VAD off) on noisy audio.
 export const ASR_MODEL = env("GEMINI_ASR_MODEL", "gemini-3.5-transcribe-live");
 export const TRANSLATE_MODEL = env("GEMINI_TRANSLATE_MODEL", "gemini-3.1-flash-lite");
+// Speech-to-speech translation model: one session gives both the source
+// transcript and its translation (the audio it also speaks is discarded).
+export const LIVE_TRANSLATE_MODEL = env("GEMINI_LIVE_TRANSLATE_MODEL", "gemini-4-live-translate");
 
 export const ANTHROPIC_API_KEY = env("ANTHROPIC_API_KEY");
 export const DEEPSEEK_API_KEY = env("DEEPSEEK_API_KEY");
@@ -95,7 +98,7 @@ export const SOURCE_LANG_ISO: Record<string, string> = {
 
 export const DEEPSEEK_BASE_URL = env("DEEPSEEK_BASE_URL", "https://api.deepseek.com/anthropic");
 
-export type TranslateSdk = "anthropic" | "openai" | "gemini" | "bergamot" | "none";
+export type TranslateSdk = "anthropic" | "openai" | "gemini" | "gemini-live" | "bergamot" | "none";
 
 export interface TranslateBackend {
   id: string;
@@ -121,6 +124,9 @@ export const TRANSLATE_BACKENDS_BUILTIN: TranslateBackend[] = [
     base_url: DEEPSEEK_BASE_URL,
   },
   { id: "gemini", label: "Gemini", sdk: "gemini", model: null, api_key_env: "GEMINI_API_KEY" },
+  // The translation the gemini-translate ASR session produces; only offered
+  // with that ASR.
+  { id: "gemini-live", label: "Gemini Live Translate (built in)", sdk: "gemini-live", model: null, api_key_env: "GEMINI_API_KEY" },
   // After the keyed ones: the default only without an API key.
   { id: "local", label: "Local translation", sdk: "bergamot", model: null },
   { id: "none", label: "None (transcript only)", sdk: "none", model: null },
@@ -236,6 +242,17 @@ export const PARTIAL_MIN_NEW_BYTES = 24;
 // flush the held tail once the hypothesis has been idle this long.
 export const GEMINI_INTERIM_HOLDBACK_CHARS = 20;
 export const GEMINI_INTERIM_FLUSH_SEC = 1.5;
+// gemini-live translation: a sentence's translation closes at most this
+// long after its source was cut (see onLiveTranslation; 2.5-3 s scored best
+// replaying recorded sessions, 1 s shifted 18% of sentences).
+export const LIVE_TR_WINDOW_SEC = 2.5;
+export const LIVE_TR_SENTENCE_MAX_CHARS = 150;
+// Gemini Live Translate session handover on go_away (see
+// runOneLiveTranslateSession): move to the next session at the first chunk
+// quieter than QUIET_PEAK or FORCE later, and give the old one DRAIN.
+export const LIVE_TR_ROTATE_FORCE_SEC = 20;
+export const LIVE_TR_QUIET_PEAK = 1500;
+export const LIVE_TR_DRAIN_SEC = 3;
 
 // Audio gate: skip chunks whose absolute peak is below this (synthetic silence).
 export const AUDIO_GATE_PEAK = 200;
@@ -563,8 +580,8 @@ export function listTranslateBackends(): Array<{ id: string; label: string; cont
 // a managed model is listed even before it's downloaded (ready: false) so the
 // UI can offer the download; only ready entries can run a session. glossary:
 // biases recognition with the glossary.
-export function listAsrBackends(): Array<{ id: string; label: string; ready: boolean; glossary?: boolean }> {
-  const out: Array<{ id: string; label: string; ready: boolean; glossary?: boolean }> = [];
+export function listAsrBackends(): Array<{ id: string; label: string; ready: boolean; glossary?: boolean; translates?: boolean }> {
+  const out: Array<{ id: string; label: string; ready: boolean; glossary?: boolean; translates?: boolean }> = [];
   if (qwenBinAvailable()) {
     for (const m of QWEN_MODELS) {
       const ready = qwenModelReady(m);
@@ -574,7 +591,11 @@ export function listAsrBackends(): Array<{ id: string; label: string; ready: boo
   if (localAsrAvailable(VOXTRAL_BIN, VOXTRAL_MODEL_DIR)) out.push({ id: "voxtral", label: "Voxtral (local)", ready: true });
   if (DASHSCOPE_API_KEY) out.push({ id: "qwen-cloud", label: "Qwen ASR (Cloud)", ready: true });
   if (OPENAI_API_KEY) out.push({ id: "openai-realtime", label: "OpenAI Realtime", ready: true });
-  if (process.env.GEMINI_API_KEY) out.push({ id: "gemini", label: "Gemini Live", ready: true, glossary: true });
+  if (process.env.GEMINI_API_KEY) {
+    out.push({ id: "gemini", label: "Gemini Live", ready: true, glossary: true });
+    // translates: also produces the translation (translate backend gemini-live).
+    out.push({ id: "gemini-translate", label: "Gemini Live Translate", ready: true, translates: true });
+  }
   return out;
 }
 

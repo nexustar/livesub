@@ -46,6 +46,7 @@ Choose them in **Settings → Backends**.
 | Qwen Cloud | `DASHSCOPE_API_KEY` (best cloud option over music) |
 | OpenAI Realtime | `OPENAI_API_KEY` (best on clean speech) |
 | Gemini Live | `GEMINI_API_KEY` |
+| Gemini Live Translate | `GEMINI_API_KEY`; transcribes and translates in one go: pick **Gemini Live Translate (built in)** as the translation for the fastest bilingual captions (text about 1 s after speech, the translation 0.2 s later). Detects the spoken language itself, so the source language setting is ignored; now and then a translation lands on the sentence next to its own |
 | Voxtral 4B (local) | build [voxtral.c](https://github.com/antirez/voxtral.c), set `VOXTRAL_BIN` and `VOXTRAL_MODEL_DIR` |
 
 | Translation | Setup |
@@ -53,6 +54,7 @@ Choose them in **Settings → Backends**.
 | DeepSeek | `DEEPSEEK_API_KEY` (cheapest) |
 | Claude Haiku / Sonnet | `ANTHROPIC_API_KEY` (best quality) |
 | Gemini | `GEMINI_API_KEY` |
+| Gemini Live Translate (built in) | with the Gemini Live Translate speech-to-text only; translates from the audio, no scene notes or glossary (names come out unevenly). A Chinese target is sometimes answered in Traditional characters |
 | Ollama, LM Studio, OpenRouter, ... | an entry in `livesub.toml` |
 | Local translation | none; download the models for your language pair from the page (50–70 MB per direction) |
 

@@ -107,6 +107,7 @@ const LOCALES = {
     "Qwen ASR (Cloud)": "Qwen ASR（云端）",
     "None (transcript only)": "无（仅转写）",
     "Local translation": "本地翻译",
+    "Gemini Live Translate (built in)": "Gemini Live Translate（内置）",
     "Speech-to-text models": "语音识别模型",
     "Translation models": "翻译模型",
     "The scene summary is only used with LLM translation (Claude, DeepSeek, Gemini, …).":

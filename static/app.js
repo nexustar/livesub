@@ -158,6 +158,7 @@ function populateBackendSelect(sel, items, savedValue) {
     opt.dataset.ready = it.ready === false ? "0" : "1";
     opt.dataset.context = it.context ? "1" : "0";
     opt.dataset.glossary = it.glossary ? "1" : "0";
+    opt.dataset.translates = it.translates ? "1" : "0";
     sel.appendChild(opt);
   }
   if (savedValue && [...sel.options].some(o => o.value === savedValue)) {
@@ -184,6 +185,7 @@ async function loadBackends() {
   let savedTr = localStorage.getItem(LS_TR);
   if (savedTr === "claude") savedTr = "claude-haiku";
   populateBackendSelect(translateBackendSel, data.translate || [], savedTr);
+  syncBuiltInTranslation(false);
   updateMtHint();
   applyContextUse();
   // Hide the topic/Research row entirely if no hints backend is configured.
@@ -611,6 +613,8 @@ inputSourceSel.addEventListener("change", () => {
 });
 asrBackendSel.addEventListener("change", () => {
   localStorage.setItem(LS_ASR, asrBackendSel.value);
+  syncBuiltInTranslation(true);
+  updateMtHint();
   updateAsrModelHint();
   applyContextUse();
   renderWelcome();
@@ -644,6 +648,24 @@ function fillDevices(select, devices, m) {
   select.value = devices.some((d) => d.name === want) ? want : "cpu";
   select.hidden = devices.length < 2;
   select.setAttribute("aria-label", t("{label}: device", { label: m.label }));
+}
+
+// The "gemini-live" translator is the translation a translating ASR
+// (Gemini Live Translate) makes itself: offered only with that ASR, and
+// picked when the user switches to it.
+function syncBuiltInTranslation(asrChanged) {
+  const opt = [...translateBackendSel.options].find((o) => o.value === "gemini-live");
+  if (!opt) return;
+  const on = asrBackendSel.selectedOptions[0]?.dataset.translates === "1";
+  opt.hidden = !on;
+  opt.disabled = !on;
+  const before = translateBackendSel.value;
+  if (on && asrChanged) translateBackendSel.value = "gemini-live";
+  if (!on && translateBackendSel.value === "gemini-live") {
+    const other = [...translateBackendSel.options].find((o) => !o.disabled);
+    if (other) translateBackendSel.value = other.value;
+  }
+  if (translateBackendSel.value !== before) localStorage.setItem(LS_TR, translateBackendSel.value);
 }
 
 translateBackendSel.addEventListener("change", () => {

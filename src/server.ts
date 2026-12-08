@@ -33,7 +33,7 @@ import {
 import { generateHints } from "./hints.js";
 import { cancelDownload, deleteModel, listModels, mtRouteModels, startDownload } from "./models.js";
 import { mtLangCode } from "./mt.js";
-import { Pipeline } from "./pipeline.js";
+import { liveTranslateTarget, Pipeline } from "./pipeline.js";
 import { log } from "./util.js";
 
 const MIME: Record<string, string> = {
@@ -396,8 +396,14 @@ function startSession(ws: WebSocket, firstData: Buffer, preConfigAudio: Buffer[]
   }
   let translateBackend = String(cfg.translate_backend ?? "").trim().toLowerCase();
   const trAvailable = new Set(listTranslateBackends().map((b) => b.id));
+  // gemini-live is the translation a gemini-translate session makes itself.
+  if (asrBackend !== "gemini-translate") trAvailable.delete("gemini-live");
   // `none` is always present, so this fallback always lands somewhere.
   if (!trAvailable.has(translateBackend)) translateBackend = trAvailable.values().next().value ?? "none";
+  if (asrBackend === "gemini-translate" && !liveTranslateTarget(targetLang)) {
+    ws.close(1003, `Gemini Live Translate doesn't know the target language ${JSON.stringify(targetLang.slice(0, 40))}`);
+    return null;
+  }
   // Refused like a missing ASR model; an auto source is checked per sentence.
   if (translateBackend === "local") {
     const route = mtRouteInfo(sourceLang, targetLang);
@@ -416,7 +422,7 @@ function startSession(ws: WebSocket, firstData: Buffer, preConfigAudio: Buffer[]
 
   // Only construct the Gemini client when a chosen backend needs it.
   let gemini: GoogleGenAI | null = null;
-  if ((asrBackend === "gemini" || translateBackend === "gemini") && GEMINI_API_KEY) {
+  if ((asrBackend === "gemini" || asrBackend === "gemini-translate" || translateBackend === "gemini") && GEMINI_API_KEY) {
     gemini = new GoogleGenAI({ apiKey: GEMINI_API_KEY, httpOptions: { apiVersion: "v1beta" } });
   }
 
