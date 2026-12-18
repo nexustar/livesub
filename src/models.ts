@@ -7,7 +7,7 @@
 
 import { createHash, type Hash } from "node:crypto";
 import { createReadStream, createWriteStream, mkdirSync, renameSync, rmSync, statSync, statfsSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createZstdDecompress } from "node:zlib";
@@ -191,6 +191,7 @@ export function startDownload(id: string): string | null {
 async function downloadFile(d: Download, f: DownloadFile, job: Job): Promise<void> {
   const dest = join(d.dir, f.name);
   if (fileSize(dest) === f.size) return;
+  mkdirSync(dirname(dest), { recursive: true }); // alignment_tokenizer/ in the Cohere repos
   const part = `${dest}.part`;
   // A compressed file can't resume mid-stream: drop what's there.
   let start = d.zstd ? 0 : fileSize(part);
@@ -293,7 +294,7 @@ export function deleteModel(id: string): string | null {
   rmSync(d.dir, { recursive: true, force: true });
   // And the bf16 download from before int8, which would otherwise stay in use.
   const q = qwenModel(id);
-  if (q) rmSync(join(DATA_DIR, "models", q.legacy.dirName), { recursive: true, force: true });
+  if (q?.legacy) rmSync(join(DATA_DIR, "models", q.legacy.dirName), { recursive: true, force: true });
   lastError.delete(id);
   log.info(`model deleted: ${d.id}`);
   return null;

@@ -103,6 +103,8 @@ const LOCALES = {
     // Backend labels from /api/backends
     "Qwen (small, local)": "Qwen（小，本地）",
     "Qwen (large, local)": "Qwen（大，本地）",
+    "Cohere (small, local)": "Cohere（小，本地）",
+    "Cohere (large, local)": "Cohere（大，本地）",
     "Voxtral (local)": "Voxtral（本地）",
     "Qwen ASR (Cloud)": "Qwen ASR（云端）",
     "None (transcript only)": "无（仅转写）",

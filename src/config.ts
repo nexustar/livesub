@@ -360,31 +360,53 @@ export const VOXTRAL_BIN = env("VOXTRAL_BIN", "voxtral");
 export const VOXTRAL_MODEL_DIR = env("VOXTRAL_MODEL_DIR", "voxtral-realtime-4b");
 export const VOXTRAL_INTERVAL_SEC = envFloat("VOXTRAL_INTERVAL_SEC", "2.0");
 
-// Two qwen3-asr variants ship in the same binary; only the model dir differs.
+// The local models all run in the quickasr binary; only the model dir differs.
 // Each is either external (its env var names a dir the user manages) or
-// managed (livesub downloads it into DATA_DIR/models/). Managed models are
+// managed (livesub downloads it into DATA_DIR/models/). Managed Qwen models are
 // Qwen3-ASR quantized to int8 by `quickasr quantize` (needs quickasr 0.4):
 // as accurate as the original bf16 weights when streaming, 40% smaller and
 // lighter on memory. A complete bf16 download from before (`legacy`) is still
-// used until the int8 one is there. Revisions are pinned so the sizes and
-// checksums below stay valid; sha256 is only published for the LFS weight
-// files, the small files are checked by size.
+// used until the int8 one is there. Cohere Transcribe 2 (needs quickasr 0.6)
+// takes 14 languages only (`languages`); quickasr ignores the Qwen-only flags
+// for it. Revisions are pinned so the sizes and checksums below stay valid;
+// sha256 is only published for the LFS weight files, the small files are
+// checked by size.
 export interface QwenModelFile {
   name: string;
   size: number;
   sha256?: string;
 }
 export interface QwenModel {
-  id: "qwen-small" | "qwen-large";
+  id: "qwen-small" | "qwen-large" | "cohere-small" | "cohere-large";
   label: string;
+  // In the ASR dropdown
+  backendLabel: string;
   repo: string;
   revision: string;
   dirName: string;
   envName: string;
   envDir: string;
   files: QwenModelFile[];
-  legacy: { dirName: string; files: QwenModelFile[] };
+  legacy?: { dirName: string; files: QwenModelFile[] };
+  // Source languages it transcribes (lowercased <select> values); all if absent
+  languages?: string[];
 }
+// The same in both Cohere repos; quickasr reads the alignment tokenizer for
+// its CTC timing.
+const COHERE_COMMON_FILES: QwenModelFile[] = [
+  { name: "generation_config.json", size: 250 },
+  { name: "processor_config.json", size: 1187 },
+  { name: "special_tokens_map.json", size: 4086 },
+  { name: "tokenizer.json", size: 1816684 },
+  { name: "tokenizer_config.json", size: 4238 },
+  { name: "alignment_tokenizer/tokenizer.json", size: 1639617 },
+  { name: "alignment_tokenizer/tokenizer_config.json", size: 269 },
+];
+// Cohere Transcribe 2's 14 languages (Greek has no entry in the <select>)
+const COHERE_LANGUAGES = [
+  "arabic", "chinese", "dutch", "english", "french", "german", "greek",
+  "italian", "japanese", "korean", "polish", "portuguese", "spanish", "vietnamese",
+];
 const QWEN_TOKENIZER_FILES: QwenModelFile[] = [
   { name: "vocab.json", size: 2776833 },
   { name: "merges.txt", size: 1671853 },
@@ -393,6 +415,7 @@ export const QWEN_MODELS: QwenModel[] = [
   {
     id: "qwen-small",
     label: "Qwen3-ASR 0.6B",
+    backendLabel: "Qwen (small, local)",
     repo: "quickasr/Qwen3-ASR-0.6B-q8",
     revision: "2d9de61dfc9edfdf610e27bad2cb5877d3fab929",
     dirName: "qwen3-asr-0.6b-q8",
@@ -418,6 +441,7 @@ export const QWEN_MODELS: QwenModel[] = [
   {
     id: "qwen-large",
     label: "Qwen3-ASR 1.7B",
+    backendLabel: "Qwen (large, local)",
     repo: "quickasr/Qwen3-ASR-1.7B-q8",
     revision: "25e43984d83085eb34285e8220a7dcc34c682333",
     dirName: "qwen3-asr-1.7b-q8",
@@ -441,6 +465,38 @@ export const QWEN_MODELS: QwenModel[] = [
         { name: "model-00002-of-00002.safetensors", size: 478200688 },
       ],
     },
+  },
+  {
+    id: "cohere-small",
+    label: "Cohere Transcribe 2 Nano",
+    backendLabel: "Cohere (small, local)",
+    repo: "CohereLabs/cohere-transcribe-2.0-nano",
+    revision: "d99838e261282b5198596c33d7a106ca66230ff0",
+    dirName: "cohere-transcribe-2.0-nano",
+    envName: "COHERE_MODEL_DIR_SMALL",
+    envDir: env("COHERE_MODEL_DIR_SMALL", ""),
+    files: [
+      { name: "config.json", size: 1936 },
+      ...COHERE_COMMON_FILES,
+      { name: "model.safetensors", size: 912147414, sha256: "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14" },
+    ],
+    languages: COHERE_LANGUAGES,
+  },
+  {
+    id: "cohere-large",
+    label: "Cohere Transcribe 2 (2B)",
+    backendLabel: "Cohere (large, local)",
+    repo: "CohereLabs/cohere-transcribe-2.0",
+    revision: "e7a14c47621a0b2f905fe22e42f601ac0e218201",
+    dirName: "cohere-transcribe-2.0",
+    envName: "COHERE_MODEL_DIR_LARGE",
+    envDir: env("COHERE_MODEL_DIR_LARGE", ""),
+    files: [
+      { name: "config.json", size: 1938 },
+      ...COHERE_COMMON_FILES,
+      { name: "model.safetensors", size: 4294823566, sha256: "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30" },
+    ],
+    languages: COHERE_LANGUAGES,
   },
 ];
 
@@ -535,7 +591,7 @@ function filesReady(dir: string, files: QwenModelFile[]): boolean {
 
 // The bf16 download from before int8, while the int8 one isn't complete.
 function qwenLegacyDir(m: QwenModel): string | null {
-  if (m.envDir || filesReady(qwenManagedDir(m), m.files)) return null;
+  if (!m.legacy || m.envDir || filesReady(qwenManagedDir(m), m.files)) return null;
   const dir = join(DATA_DIR, "models", m.legacy.dirName);
   return filesReady(dir, m.legacy.files) ? dir : null;
 }
@@ -585,7 +641,7 @@ export function listAsrBackends(): Array<{ id: string; label: string; ready: boo
   if (qwenBinAvailable()) {
     for (const m of QWEN_MODELS) {
       const ready = qwenModelReady(m);
-      if (ready || !m.envDir) out.push({ id: m.id, label: m.id === "qwen-large" ? "Qwen (large, local)" : "Qwen (small, local)", ready });
+      if (ready || !m.envDir) out.push({ id: m.id, label: m.backendLabel, ready });
     }
   }
   if (localAsrAvailable(VOXTRAL_BIN, VOXTRAL_MODEL_DIR)) out.push({ id: "voxtral", label: "Voxtral (local)", ready: true });

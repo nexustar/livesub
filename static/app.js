@@ -66,7 +66,7 @@ const LS_GLOSSARY = "livesub.glossary";
 const LS_DEBUG = "livesub.debugMode";
 const LS_FONT_LARGE = "livesub.fontLarge";
 const LS_SETTINGS_TAB = "livesub.settingsTab";
-// Per local model, suffixed with its id (qwen-small / qwen-large).
+// Per local model, suffixed with its id (qwen-small, cohere-large, ...).
 const LS_QWEN_CHUNK = "livesub.qwenChunkSec.";
 const LS_QWEN_DEVICE = "livesub.qwenDevice.";
 

@@ -453,7 +453,7 @@ export class Pipeline {
 
   private async asrWorker(): Promise<void> {
     try {
-      if (this.asrBackend === "qwen-small" || this.asrBackend === "qwen-large") {
+      if (qwenModel(this.asrBackend)) {
         await this.qwenAsrWorker();
       } else if (this.asrBackend === "voxtral") {
         await this.voxtralAsrWorker();
@@ -509,8 +509,17 @@ export class Pipeline {
       await this.safeSendJson({
         type: "error",
         message: model?.envDir
-          ? `Qwen model dir not found (${model.envName}=${JSON.stringify(modelDir)}).`
-          : `Qwen model for ${this.asrBackend} is not downloaded — download it in Settings → Backends.`,
+          ? `Model dir not found (${model.envName}=${JSON.stringify(modelDir)}).`
+          : `The model for ${this.asrBackend} is not downloaded — download it in Settings → Backends.`,
+      });
+      return;
+    }
+    // quickasr would exit on a language the model lacks, with the reason only in its log.
+    const lang = (this.sourceLang || "").trim().toLowerCase();
+    if (model.languages && lang && lang !== "auto" && !model.languages.includes(lang)) {
+      await this.safeSendJson({
+        type: "error",
+        message: `${model.label} does not transcribe ${this.sourceLang}. Pick Auto or another speech model.`,
       });
       return;
     }
