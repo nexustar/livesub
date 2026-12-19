@@ -264,6 +264,7 @@ function overlayOptions() {
     transparent: true,
     backgroundColor: "#00000000",
     hasShadow: false,
+    ...(process.platform === "darwin" ? { type: "panel" } : {}),
     alwaysOnTop: true,
     fullscreenable: false,
     maximizable: false,
@@ -275,7 +276,9 @@ function setupOverlay(win) {
   overlay = win;
   // Above full-screen video too.
   win.setAlwaysOnTop(true, "screen-saver");
-  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  // Without skipTransformProcessType, macOS drops the app's Dock icon for good;
+  // a panel (overlayOptions) shows over full-screen apps without that.
+  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
   rememberBounds(win, "overlayBounds");
   win.on("closed", () => {
     if (overlay !== win) return;
