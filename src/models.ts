@@ -12,7 +12,7 @@ import { PassThrough, Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createZstdDecompress } from "node:zlib";
 
-import { DATA_DIR, HF_ENDPOINT, MT_ENDPOINT, QWEN_MODELS, qwenDevices, qwenManagedDir, qwenModel, qwenModelDir, qwenModelReady, qwenUnavailable } from "./config.js";
+import { DATA_DIR, QWEN_MODELS, qwenDevices, qwenManagedDir, qwenModel, qwenModelDir, qwenModelReady, qwenUnavailable, resolveConfig } from "./config.js";
 import { mtModelById, mtModelDir, mtModelId, mtModelReady, mtRoute } from "./mt.js";
 import { MT_MODELS, MT_RECORDS_URL, type MtModel } from "./mt-models.js";
 import { log } from "./util.js";
@@ -44,18 +44,19 @@ function qwenDownload(id: string): Download | null {
     id: m.id,
     label: `${m.repo}@${m.revision.slice(0, 8)}`,
     dir: qwenManagedDir(m),
-    files: m.files.map((f) => ({ ...f, url: `${HF_ENDPOINT}/${m.repo}/resolve/${m.revision}/${f.name}` })),
+    files: m.files.map((f) => ({ ...f, url: `${resolveConfig().mirrors.hf}/${m.repo}/resolve/${m.revision}/${f.name}` })),
     zstd: false,
     ready: () => qwenModelReady(m),
   };
 }
 
 function mtDownload(m: MtModel): Download {
+  const mirror = resolveConfig().mirrors.mt;
   return {
     id: mtModelId(m),
     label: `firefox-translations ${m.from}-${m.to} ${m.version}`,
     dir: mtModelDir(m),
-    files: m.files.map((f) => ({ name: f.name, size: f.size, sha256: f.sha256, url: `${MT_ENDPOINT}/${f.path}`, record: f.record })),
+    files: m.files.map((f) => ({ name: f.name, size: f.size, sha256: f.sha256, url: `${mirror}/${f.path}`, record: f.record })),
     zstd: true,
     ready: () => mtModelReady(m),
   };
@@ -267,7 +268,7 @@ async function fetchMovedAttachment(f: DownloadFile, signal: AbortSignal): Promi
   const rec = ((await res.json()) as { data: { decompressedHash: string; attachment: { location: string } } }).data;
   if (rec.decompressedHash !== f.sha256) throw new Error(`${f.name}: updated upstream; a newer livesub may have it`);
   log.info(`model file moved upstream: ${f.name} -> ${rec.attachment.location}`);
-  return fetch(`${MT_ENDPOINT}/${rec.attachment.location}`, { signal });
+  return fetch(`${resolveConfig().mirrors.mt}/${rec.attachment.location}`, { signal });
 }
 
 // A sha256 primed with the bytes already in `part` (for a resumed download).

@@ -1,5 +1,6 @@
-// Configuration + backend registry — env constants, the translate-backend
-// registry (built-ins + livesub.toml), and per-backend availability checks.
+// Configuration + backend registry — env constants read once at start, and
+// the settings a session picks up when it starts (resolveConfig: API keys,
+// model names, endpoints, the translate backends incl. livesub.toml).
 // Two path anchors: user config (.env / livesub.toml) resolves against the
 // working directory, bundled assets (static/) against the package root — see
 // ROOT and PKG_DIR below.
@@ -10,7 +11,7 @@ import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { config as loadDotenv } from "dotenv";
+import { config as loadDotenv, parse as parseDotenv } from "dotenv";
 import { parse as parseToml } from "smol-toml";
 import { MT_BASE_URL } from "./mt-models.js";
 import { log } from "./util.js";
@@ -23,7 +24,11 @@ const PKG_DIR = dirname(HERE);
 // current working directory, so an installed `livesub` reads the .env where it's
 // launched — not from inside node_modules. Overridable via LIVESUB_CONFIG_DIR.
 export const ROOT = process.env.LIVESUB_CONFIG_DIR || process.cwd();
-loadDotenv({ path: join(ROOT, ".env") });
+const ENV_FILE = join(ROOT, ".env");
+const TOML_FILE = join(ROOT, "livesub.toml");
+// The environment livesub was started with; what it sets wins over .env.
+const START_ENV: Record<string, string | undefined> = { ...process.env };
+loadDotenv({ path: ENV_FILE });
 
 function env(key: string, def = ""): string {
   const v = process.env[key];
@@ -49,29 +54,6 @@ export function resolveRel(p: string): string {
   return isAbsolute(p) ? p : join(ROOT, p);
 }
 
-export const GEMINI_API_KEY = env("GEMINI_API_KEY");
-// Dedicated Live-API ASR model, not a dialog model: no system prompt; biasing
-// goes through languageCodes/customVocabulary. The old native-audio default
-// transcribed nothing (VAD on) or garbage (VAD off) on noisy audio.
-export const ASR_MODEL = env("GEMINI_ASR_MODEL", "gemini-3.5-transcribe-live");
-export const TRANSLATE_MODEL = env("GEMINI_TRANSLATE_MODEL", "gemini-3.1-flash-lite");
-// Speech-to-speech translation model: one session gives both the source
-// transcript and its translation (the audio it also speaks is discarded).
-export const LIVE_TRANSLATE_MODEL = env("GEMINI_LIVE_TRANSLATE_MODEL", "gemini-4-live-translate");
-
-export const ANTHROPIC_API_KEY = env("ANTHROPIC_API_KEY");
-export const DEEPSEEK_API_KEY = env("DEEPSEEK_API_KEY");
-export const OPENAI_API_KEY = env("OPENAI_API_KEY");
-export const OPENAI_REALTIME_MODEL = env("OPENAI_REALTIME_MODEL", "gpt-realtime-whisper");
-export const DASHSCOPE_API_KEY = env("DASHSCOPE_API_KEY");
-// DashScope Qwen3-ASR-Flash-Realtime — Alibaba's cloud-hosted Qwen ASR. Two
-// regions: international (Singapore) at dashscope-intl, mainland China at
-// dashscope. Default to international; override via env if needed.
-export const DASHSCOPE_BASE_URL = env(
-  "DASHSCOPE_BASE_URL",
-  "wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime",
-);
-export const DASHSCOPE_REALTIME_MODEL = env("DASHSCOPE_REALTIME_MODEL", "qwen3-asr-flash-realtime");
 // Server VAD threshold for DashScope (range 0-1, lower = catch quieter speech,
 // higher = need louder audio). Alibaba documents 0.2; 0.5 is our empirical
 // default — tune per environment.
@@ -96,10 +78,10 @@ export const SOURCE_LANG_ISO: Record<string, string> = {
   russian: "ru",
 };
 
-export const DEEPSEEK_BASE_URL = env("DEEPSEEK_BASE_URL", "https://api.deepseek.com/anthropic");
-
 export type TranslateSdk = "anthropic" | "openai" | "gemini" | "gemini-live" | "bergamot" | "none";
 
+// A translator backend: which SDK to talk to, what model, and where to point.
+// Users add their own via livesub.toml (same schema, sdk anthropic or openai).
 export interface TranslateBackend {
   id: string;
   label: string;
@@ -107,44 +89,192 @@ export interface TranslateBackend {
   model: string | null;
   api_key_env?: string;
   base_url?: string;
+  // The key api_key_env names, as resolved; never sent to a client.
+  api_key?: string;
 }
 
-// Translator backends. Single source of truth for the UI dropdown, which SDK to
-// talk to, what model, and where to point. Users add their own via livesub.toml
-// (same schema).
-export const TRANSLATE_BACKENDS_BUILTIN: TranslateBackend[] = [
-  { id: "claude-haiku", label: "Claude Haiku", sdk: "anthropic", model: "claude-haiku-5-5", api_key_env: "ANTHROPIC_API_KEY" },
-  { id: "claude-sonnet", label: "Claude Sonnet", sdk: "anthropic", model: "claude-sonnet-5-5", api_key_env: "ANTHROPIC_API_KEY" },
+// A service livesub calls: one of the built-in ones (BUILTIN_PROVIDERS), or
+// one the user added (an OpenAI- or Anthropic-compatible endpoint).
+export type ProviderApi = "anthropic" | "openai" | "gemini" | "dashscope";
+export type BuiltinProviderId = "anthropic" | "deepseek" | "gemini" | "openai" | "dashscope";
+export interface Provider {
+  id: string;
+  label: string;
+  api: ProviderApi;
+  builtin: boolean;
+  // Built-in: the variable that can hold its key.
+  key_env?: string;
+  // The key to use: empty when there is none or the service is switched off.
+  key: string;
+  // The key that is set, whether or not the service is on.
+  stored_key: string;
+  // Off: nothing of this service is offered, its key stays.
+  enabled: boolean;
+  // Where the key came from: saved in the desktop app, the environment or
+  // .env, or livesub.toml.
+  key_source: "settings" | "env" | "file" | null;
+  base_url?: string;
+  // The user's choices, by model name: true adds a model to the translate
+  // list, false takes a default one off it.
+  models: Record<string, boolean>;
+}
+
+// What the user configures: livesub.toml ([providers.<id>], [mirrors]), and
+// in the desktop app what its Services tab saved (applySettings; it wins).
+export interface ProviderSettings {
+  label?: string;
+  api?: "openai" | "anthropic";
+  base_url?: string;
+  api_key?: string;
+  api_key_env?: string;
+  models?: Record<string, boolean>;
+  enabled?: boolean;
+}
+export interface Settings {
+  providers: Record<string, ProviderSettings>;
+  mirrors: { hf?: string; mt?: string };
+}
+
+interface BuiltinProvider {
+  id: BuiltinProviderId;
+  label: string;
+  api: ProviderApi;
+  key_env: string;
+  base_url?: string;
+  // An older variable that overrides base_url.
+  base_url_env?: string;
+  // Where to get a key.
+  key_url: string;
+  // What a key is used for, shown in the Services tab.
+  uses: string;
+}
+
+// In the order their backends are listed.
+const BUILTIN_PROVIDERS: BuiltinProvider[] = [
+  { id: "anthropic", label: "Anthropic", api: "anthropic", key_env: "ANTHROPIC_API_KEY", key_url: "https://console.anthropic.com/settings/keys", uses: "Translation (Claude) and web search" },
   {
-    id: "deepseek-flash",
-    label: "DeepSeek Flash",
-    sdk: "anthropic",
-    model: env("DEEPSEEK_TRANSLATE_MODEL", "deepseek-flash"),
-    api_key_env: "DEEPSEEK_API_KEY",
-    base_url: DEEPSEEK_BASE_URL,
+    id: "deepseek",
+    label: "DeepSeek",
+    api: "anthropic",
+    key_env: "DEEPSEEK_API_KEY",
+    base_url: "https://api.deepseek.com/anthropic",
+    base_url_env: "DEEPSEEK_BASE_URL",
+    key_url: "https://platform.deepseek.com/api_keys",
+    uses: "Translation and web search",
   },
-  { id: "gemini", label: "Gemini", sdk: "gemini", model: null, api_key_env: "GEMINI_API_KEY" },
-  // The translation the gemini-translate ASR session produces; only offered
-  // with that ASR.
-  { id: "gemini-live", label: "Gemini Live Translate (built in)", sdk: "gemini-live", model: null, api_key_env: "GEMINI_API_KEY" },
-  // After the keyed ones: the default only without an API key.
-  { id: "local", label: "Local translation", sdk: "bergamot", model: null },
-  { id: "none", label: "None (transcript only)", sdk: "none", model: null },
+  { id: "gemini", label: "Google Gemini", api: "gemini", key_env: "GEMINI_API_KEY", key_url: "https://aistudio.google.com/apikey", uses: "Speech-to-text, translation and web search" },
+  { id: "openai", label: "OpenAI", api: "openai", key_env: "OPENAI_API_KEY", key_url: "https://platform.openai.com/api-keys", uses: "Speech-to-text (OpenAI Realtime); translation with a model you add" },
+  // DashScope Qwen3-ASR-Flash-Realtime — Alibaba's cloud-hosted Qwen ASR. Two
+  // regions: international (Singapore) at dashscope-intl, mainland China at
+  // dashscope. International by default.
+  {
+    id: "dashscope",
+    label: "Alibaba Cloud Model Studio",
+    api: "dashscope",
+    key_env: "DASHSCOPE_API_KEY",
+    base_url: "wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime",
+    base_url_env: "DASHSCOPE_BASE_URL",
+    key_url: "https://modelstudio.console.alibabacloud.com/?tab=model#/api-key",
+    uses: "Speech-to-text (Qwen ASR)",
+  },
 ];
 
-// Read user-defined backends from livesub.toml (config dir, see ROOT) if present. Skipped
-// silently when the file doesn't exist. Each entry must have id/label/sdk/model.
-function loadCustomTranslateBackends(): TranslateBackend[] {
-  const cfgPath = join(ROOT, "livesub.toml");
-  if (!existsSync(cfgPath)) return [];
+const PROVIDER_ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+export function builtinProvider(id: string): BuiltinProvider | null {
+  return BUILTIN_PROVIDERS.find((p) => p.id === id) ?? null;
+}
+
+// What a session runs on. Resolved when a session starts and for each API
+// request, so a change needs no server restart; a running session keeps the
+// one it started with.
+export interface RuntimeConfig {
+  providers: Record<BuiltinProviderId, Provider> & Record<string, Provider>;
+  models: {
+    geminiAsr: string;
+    geminiTranslate: string;
+    geminiLiveTranslate: string;
+    openaiRealtime: string;
+    dashscopeRealtime: string;
+  };
+  // Dropdown order: each service's default models, then the ones the user
+  // added, local and none, then livesub.toml's [[translate]] entries.
+  translate: TranslateBackend[];
+  // /api/hints (scene-seed -> glossary research): one backend per search
+  // engine, picked in the UI. hintsDefault (HINTS_BACKEND) names the default;
+  // "auto" takes the first available, in this order.
+  hints: HintsBackend[];
+  hintsDefault: string;
+  // Model downloads: Hugging Face (or a mirror such as https://hf-mirror.com
+  // where huggingface.co is slow or blocked) and Firefox's CDN for the local
+  // translation models (or a mirror of it).
+  mirrors: { hf: string; mt: string };
+  // Per service, the models on the translate list without the user picking
+  // them (defaultModels).
+  defaults: Record<string, Array<{ id: string; label: string; model: string }>>;
+  // The desktop app manages the settings (its Services tab can change them).
+  managed: boolean;
+}
+
+export const MIRROR_DEFAULTS = { hf: "https://huggingface.co", mt: MT_BASE_URL };
+
+const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
+
+// Settings as written by a person or sent by the desktop app: keep what is
+// well-formed, say what was dropped.
+export function parseSettings(data: unknown, where: string): Settings {
+  const out: Settings = { providers: {}, mirrors: {} };
+  const d = (typeof data === "object" && data !== null ? data : {}) as Record<string, unknown>;
+  const providers = (typeof d.providers === "object" && d.providers !== null ? d.providers : {}) as Record<string, unknown>;
+  for (const [id, raw] of Object.entries(providers)) {
+    if (!PROVIDER_ID.test(id) || typeof raw !== "object" || raw === null) {
+      log.warning(`${where}: skipping provider ${JSON.stringify(id)} (the id takes lowercase letters, digits, - and _)`);
+      continue;
+    }
+    const e = raw as Record<string, unknown>;
+    const p: ProviderSettings = {};
+    const label = str(e.label);
+    const base_url = str(e.base_url);
+    const api_key = str(e.api_key);
+    const api_key_env = str(e.api_key_env);
+    if (label) p.label = label;
+    if (base_url) p.base_url = base_url.replace(/\/+$/, "");
+    if (api_key) p.api_key = api_key;
+    if (api_key_env) p.api_key_env = api_key_env;
+    if (e.api === "openai" || e.api === "anthropic") p.api = e.api;
+    if (typeof e.enabled === "boolean") p.enabled = e.enabled;
+    // models = ["a", "b"] (all on) or { a = true, b = false }.
+    if (Array.isArray(e.models)) p.models = Object.fromEntries(e.models.filter((m) => str(m)).map((m) => [String(m).trim(), true]));
+    else if (typeof e.models === "object" && e.models !== null) {
+      p.models = Object.fromEntries(Object.entries(e.models).filter(([k, v]) => k.trim() && typeof v === "boolean").map(([k, v]) => [k.trim(), v as boolean]));
+    }
+    if (!builtinProvider(id) && !(p.api && p.base_url)) {
+      log.warning(`${where}: skipping provider ${JSON.stringify(id)}: a service of your own needs api ("openai" or "anthropic") and base_url`);
+      continue;
+    }
+    out.providers[id] = p;
+  }
+  const mirrors = (typeof d.mirrors === "object" && d.mirrors !== null ? d.mirrors : {}) as Record<string, unknown>;
+  const hf = str(mirrors.hf);
+  const mt = str(mirrors.mt);
+  if (hf) out.mirrors.hf = hf;
+  if (mt) out.mirrors.mt = mt;
+  return out;
+}
+
+// livesub.toml (config dir, see ROOT), if present: [providers.<id>] and
+// [mirrors], plus the older [[translate]] list, each entry with
+// id/label/sdk/model.
+function loadToml(): { settings: Settings; legacy: TranslateBackend[] } {
+  const none = { settings: { providers: {}, mirrors: {} }, legacy: [] };
+  if (!existsSync(TOML_FILE)) return none;
   let data: unknown;
   try {
-    data = parseToml(readFileSync(cfgPath, "utf-8"));
+    data = parseToml(readFileSync(TOML_FILE, "utf-8"));
   } catch (e) {
     log.error(`livesub.toml parse failed: ${e instanceof Error ? e.message : String(e)}`);
-    return [];
+    return none;
   }
-  const out: TranslateBackend[] = [];
+  const legacy: TranslateBackend[] = [];
   const entries = (data as { translate?: unknown }).translate;
   const list = Array.isArray(entries) ? entries : [];
   for (const entry of list) {
@@ -159,44 +289,220 @@ function loadCustomTranslateBackends(): TranslateBackend[] {
       log.warning(`livesub.toml: sdk must be 'anthropic' or 'openai', got ${JSON.stringify(e.sdk)} (entry ${JSON.stringify(e.id)})`);
       continue;
     }
-    out.push(e as unknown as TranslateBackend);
+    legacy.push(e as unknown as TranslateBackend);
   }
-  return out;
+  return { settings: parseSettings(data, "livesub.toml"), legacy };
 }
 
-// Built-ins first, then user-defined. Order = dropdown order.
-export function allTranslateBackends(): TranslateBackend[] {
-  return [...TRANSLATE_BACKENDS_BUILTIN, ...loadCustomTranslateBackends()];
+function fileStamp(path: string): string {
+  try {
+    const st = statSync(path);
+    return `${st.mtimeMs}:${st.size}`;
+  } catch {
+    return "";
+  }
+}
+
+// From the desktop app (applySettings), over what the files say.
+let appSettings: Settings | null = null;
+let appSettingsSeq = 0;
+export function applySettings(data: unknown): void {
+  appSettings = parseSettings(data, "settings");
+  appSettingsSeq += 1;
+}
+
+let resolved: { stamp: string; config: RuntimeConfig } | null = null;
+
+// The current settings: the start environment, then .env and livesub.toml as
+// they are now (re-read only when one of the files changed), and in the
+// desktop app what it saved.
+export function resolveConfig(): RuntimeConfig {
+  const stamp = `${fileStamp(ENV_FILE)}|${fileStamp(TOML_FILE)}|${appSettingsSeq}`;
+  if (resolved?.stamp === stamp) return resolved.config;
+
+  let file: Record<string, string> = {};
+  try {
+    file = parseDotenv(readFileSync(ENV_FILE));
+  } catch {
+    // no .env
+  }
+  const get = (key: string, def = ""): string => START_ENV[key] ?? file[key] ?? def;
+  const toml = loadToml();
+  const app = appSettings ?? { providers: {}, mirrors: {} };
+
+  const providers = {} as RuntimeConfig["providers"];
+  const ids = [...BUILTIN_PROVIDERS.map((p) => p.id as string), ...Object.keys({ ...toml.settings.providers, ...app.providers }).filter((id) => !builtinProvider(id))];
+  for (const id of ids) {
+    const b = builtinProvider(id);
+    const t = toml.settings.providers[id] ?? {};
+    const a = app.providers[id] ?? {};
+    // A key saved in the app, then the environment, then livesub.toml.
+    let key = "";
+    let key_source: Provider["key_source"] = null;
+    const envKey = b ? get(b.key_env) : "";
+    const namedKey = t.api_key_env ? get(t.api_key_env) : "";
+    if (a.api_key) [key, key_source] = [a.api_key, "settings"];
+    else if (envKey) [key, key_source] = [envKey, "env"];
+    else if (t.api_key) [key, key_source] = [t.api_key, "file"];
+    else if (namedKey) [key, key_source] = [namedKey, "env"];
+    // The variable a key is expected in: without a key, the service's models
+    // stay off the list. One of the user's own may name none (no key needed).
+    const key_env = b?.key_env ?? (t.api_key ? undefined : t.api_key_env);
+    const base_url = a.base_url ?? ((b?.base_url_env && get(b.base_url_env)) || t.base_url || b?.base_url);
+    const api = b?.api ?? a.api ?? t.api;
+    if (!api) continue;
+    const enabled = a.enabled ?? t.enabled ?? true;
+    providers[id] = {
+      id,
+      label: b?.label ?? a.label ?? t.label ?? id,
+      api,
+      builtin: Boolean(b),
+      ...(key_env ? { key_env } : {}),
+      key: enabled ? key : "",
+      stored_key: key,
+      enabled,
+      key_source,
+      ...(base_url ? { base_url } : {}),
+      models: { ...t.models, ...a.models },
+    };
+  }
+
+  const models: RuntimeConfig["models"] = {
+    // Dedicated Live-API ASR model, not a dialog model: no system prompt;
+    // biasing goes through languageCodes/customVocabulary. The old
+    // native-audio default transcribed nothing (VAD on) or garbage (VAD off)
+    // on noisy audio.
+    geminiAsr: get("GEMINI_ASR_MODEL", "gemini-3.5-transcribe-live"),
+    geminiTranslate: get("GEMINI_TRANSLATE_MODEL", "gemini-3.1-flash-lite"),
+    // Speech-to-speech translation model: one session gives both the source
+    // transcript and its translation (the audio it also speaks is discarded).
+    geminiLiveTranslate: get("GEMINI_LIVE_TRANSLATE_MODEL", "gemini-4-live-translate"),
+    openaiRealtime: get("OPENAI_REALTIME_MODEL", "gpt-realtime-whisper"),
+    dashscopeRealtime: get("DASHSCOPE_REALTIME_MODEL", "qwen3-asr-flash-realtime"),
+  };
+
+  // A built-in service needs its key; one of the user's own may have none.
+  const via = (p: Provider) => ({
+    ...(p.key_env ? { api_key_env: p.key_env } : {}),
+    ...(p.key ? { api_key: p.key } : {}),
+    ...(p.base_url ? { base_url: p.base_url } : {}),
+  });
+  const sdkOf = (p: Provider): TranslateSdk => (p.api === "gemini" ? "gemini" : p.api === "openai" ? "openai" : "anthropic");
+  const translate: TranslateBackend[] = [];
+  const added: TranslateBackend[] = [];
+  const defaults = defaultModels(get("DEEPSEEK_TRANSLATE_MODEL", "deepseek-flash"), models.geminiTranslate);
+  for (const p of Object.values(providers)) {
+    if (p.api === "dashscope" || !p.enabled) continue;
+    const own = defaults[p.id] ?? [];
+    for (const d of own) {
+      if (p.models[d.model] !== false) translate.push({ id: d.id, label: d.label, sdk: sdkOf(p), model: d.model, ...via(p) });
+    }
+    // The translation the gemini-translate ASR session produces; only offered
+    // with that ASR.
+    if (p.id === "gemini") translate.push({ id: "gemini-live", label: "Gemini Live Translate (built in)", sdk: "gemini-live", model: null, ...via(p) });
+    for (const [name, on] of Object.entries(p.models)) {
+      if (on && !own.some((d) => d.model === name)) added.push({ id: `${p.id}/${name}`, label: `${p.label} · ${name}`, sdk: sdkOf(p), model: name, ...via(p) });
+    }
+  }
+  translate.push(
+    ...added,
+    // After the keyed ones: the default only without an API key.
+    { id: "local", label: "Local translation", sdk: "bergamot", model: null },
+    { id: "none", label: "None (transcript only)", sdk: "none", model: null },
+    ...toml.legacy.map((b) => (b.api_key_env ? { ...b, api_key: get(b.api_key_env) } : b)),
+  );
+
+  const hint = (p: Provider) => ({ api_key_env: p.key_env ?? "", api_key: p.key, ...(p.base_url ? { base_url: p.base_url } : {}) });
+  const config: RuntimeConfig = {
+    providers,
+    models,
+    translate,
+    hints: [
+      { id: "gemini", label: "Google Search (Gemini)", sdk: "gemini", model: get("HINTS_GEMINI_MODEL", "gemini-2.5-flash"), ...hint(providers.gemini) },
+      // low skips searches it needs.
+      { id: "claude", label: "Claude web search", sdk: "anthropic", model: get("HINTS_CLAUDE_MODEL", "claude-sonnet-5-5"), effort: "medium", ...hint(providers.anthropic) },
+      // Thinking off skips searches it needs; higher effort is slower.
+      { id: "deepseek", label: "DeepSeek web search", sdk: "anthropic", model: "deepseek-flash", effort: "low", ...hint(providers.deepseek) },
+    ],
+    hintsDefault: get("HINTS_BACKEND", "auto").trim().toLowerCase(),
+    mirrors: {
+      hf: (app.mirrors.hf ?? get("HF_ENDPOINT", toml.settings.mirrors.hf ?? MIRROR_DEFAULTS.hf)).replace(/\/+$/, ""),
+      mt: (app.mirrors.mt ?? get("MT_ENDPOINT", toml.settings.mirrors.mt ?? MIRROR_DEFAULTS.mt)).replace(/\/+$/, ""),
+    },
+    defaults,
+    managed: appSettings !== null,
+  };
+  resolved = { stamp, config };
+  return config;
+}
+
+// The models offered once a service has a key, without the user picking any:
+// a short list that is known to translate well. Everything else a service has
+// is opt-in (Provider.models). Ids are what a client saved as its choice.
+function defaultModels(deepseekModel: string, geminiModel: string): Record<string, Array<{ id: string; label: string; model: string }>> {
+  return {
+    anthropic: [
+      { id: "claude-haiku", label: "Claude Haiku", model: "claude-haiku-5-5" },
+      { id: "claude-sonnet", label: "Claude Sonnet", model: "claude-sonnet-5-5" },
+    ],
+    deepseek: [{ id: "deepseek-flash", label: "DeepSeek Flash", model: deepseekModel }],
+    gemini: [{ id: "gemini", label: "Gemini", model: geminiModel }],
+  };
 }
 
 // Available iff (a) no api_key_env declared (keyless / always-on), or (b) the
-// env var is set non-empty.
+// key it names is set non-empty.
 export function backendAvailable(b: TranslateBackend): boolean {
-  if (!b.api_key_env) return true;
-  return Boolean(process.env[b.api_key_env]);
+  return !b.api_key_env || Boolean(b.api_key);
 }
 
-export function getTranslateBackend(backendId: string): TranslateBackend | null {
-  for (const b of allTranslateBackends()) {
-    if (b.id === backendId) return b;
-  }
-  return null;
+// The Services tab: every service with what is set (never the key itself).
+export function listProviders(rc: RuntimeConfig) {
+  return Object.values(rc.providers).map((p) => {
+    const b = builtinProvider(p.id);
+    const own = rc.defaults[p.id] ?? [];
+    return {
+      id: p.id,
+      label: p.label,
+      api: p.api,
+      builtin: p.builtin,
+      configured: Boolean(p.stored_key),
+      enabled: p.enabled,
+      key_source: p.key_source,
+      // Enough to tell two keys apart.
+      key_hint: p.stored_key.length >= 12 ? p.stored_key.slice(-4) : "",
+      key_env: p.key_env ?? null,
+      base_url: p.base_url ?? "",
+      base_url_default: b?.base_url ?? "",
+      key_url: b?.key_url ?? "",
+      uses: b?.uses ?? "",
+      // Has models to pick for translation.
+      translates: p.api !== "dashscope",
+      // The models known without asking the service: the default ones and
+      // those the user chose. on: listed in the translate dropdown.
+      models: [
+        ...own.map((d) => ({ name: d.model, label: d.label, default: true, on: p.models[d.model] !== false })),
+        ...Object.entries(p.models)
+          .filter(([name]) => !own.some((d) => d.model === name))
+          .map(([name, on]) => ({ name, label: "", default: false, on })),
+      ],
+    };
+  });
 }
 
-// Turn extended thinking off on every translation call (it inflates output
-// tokens / latency). claude-sonnet-5-5 rejects {type: "disabled"} with a 400
-// and takes {type: "between_tools"} instead; everything else wants "disabled".
-export type AnthropicThinkingOff = { type: "disabled" } | { type: "between_tools" };
-export function anthropicThinkingOff(model: string): AnthropicThinkingOff {
-  return model.includes("claude-sonnet-5-5") ? { type: "between_tools" } : { type: "disabled" };
+// As little thinking as a model allows on every translation call (it inflates
+// output tokens / latency), as request fields. Most models take
+// thinking {type: "disabled"}. claude-sonnet-5-5 rejects that with a 400 and
+// takes {type: "between_tools"}. Opus 5.5 and the Fable / Mythos models can't
+// turn thinking off at all (400): leave it out and ask for low effort.
+export type AnthropicLeastThinking =
+  | { thinking: { type: "disabled" } | { type: "between_tools" } }
+  | { output_config: { effort: "low" } };
+export function anthropicLeastThinking(model: string): AnthropicLeastThinking {
+  if (model.includes("claude-sonnet-5-5")) return { thinking: { type: "between_tools" } };
+  if (/claude-(opus-5-5|fable|mythos)/.test(model)) return { output_config: { effort: "low" } };
+  return { thinking: { type: "disabled" } };
 }
-
-// /api/hints (scene-seed -> glossary research): one backend per search engine,
-// picked in the UI. HINTS_BACKEND sets the default; "auto" takes the first
-// available, in registry order.
-export const HINTS_BACKEND = env("HINTS_BACKEND", "auto").trim().toLowerCase();
-export const HINTS_CLAUDE_MODEL = env("HINTS_CLAUDE_MODEL", "claude-sonnet-5-5");
-export const HINTS_GEMINI_MODEL = env("HINTS_GEMINI_MODEL", "gemini-2.5-flash");
 
 export interface HintsBackend {
   id: string;
@@ -206,26 +512,11 @@ export interface HintsBackend {
   sdk: "anthropic" | "gemini";
   model: string;
   api_key_env: string;
+  api_key: string;
   base_url?: string;
   // output_config.effort (anthropic SDK).
   effort?: "low" | "medium" | "high";
 }
-
-export const HINTS_BACKENDS: HintsBackend[] = [
-  { id: "gemini", label: "Google Search (Gemini)", sdk: "gemini", model: HINTS_GEMINI_MODEL, api_key_env: "GEMINI_API_KEY" },
-  // low skips searches it needs.
-  { id: "claude", label: "Claude web search", sdk: "anthropic", model: HINTS_CLAUDE_MODEL, api_key_env: "ANTHROPIC_API_KEY", effort: "medium" },
-  {
-    id: "deepseek",
-    label: "DeepSeek web search",
-    sdk: "anthropic",
-    model: "deepseek-flash",
-    api_key_env: "DEEPSEEK_API_KEY",
-    base_url: DEEPSEEK_BASE_URL,
-    // Thinking off skips searches it needs; higher effort is slower.
-    effort: "low",
-  },
-];
 
 export const DEFAULT_TARGET_LANG = "Chinese (Simplified)";
 export const HISTORY_PAIRS = 5;
@@ -284,12 +575,6 @@ function defaultDataDir(): string {
   return join(xdg && isAbsolute(xdg) ? xdg : join(home, ".local", "share"), "livesub");
 }
 export const DATA_DIR = process.env.LIVESUB_DATA_DIR ? resolveRel(process.env.LIVESUB_DATA_DIR) : defaultDataDir();
-
-// Hugging Face endpoint for model downloads; point at a mirror (e.g.
-// https://hf-mirror.com) where huggingface.co is slow or blocked.
-export const HF_ENDPOINT = env("HF_ENDPOINT", "https://huggingface.co").replace(/\/+$/, "");
-// Local translation models: Firefox's CDN or a mirror of it.
-export const MT_ENDPOINT = env("MT_ENDPOINT", MT_BASE_URL).replace(/\/+$/, "");
 
 // Listen address (CLI --host / --port). Loopback by default, as anyone who
 // can reach the port can spend the API keys; 0.0.0.0 opens it to the LAN.
@@ -641,10 +926,10 @@ export function qwenModelReady(m: QwenModel): boolean {
   return filesReady(qwenManagedDir(m), m.files) || qwenLegacyDir(m) !== null;
 }
 
-// Translate dropdown contents — registry filtered by env availability.
+// Translate dropdown contents — the backends whose key is set.
 // context: uses the scene summary and glossary.
-export function listTranslateBackends(): Array<{ id: string; label: string; context: boolean }> {
-  return allTranslateBackends()
+export function listTranslateBackends(rc: RuntimeConfig): Array<{ id: string; label: string; context: boolean }> {
+  return rc.translate
     .filter(backendAvailable)
     .map((b) => ({ id: b.id, label: b.label, context: b.sdk === "anthropic" || b.sdk === "openai" || b.sdk === "gemini" }));
 }
@@ -655,7 +940,7 @@ export function listTranslateBackends(): Array<{ id: string; label: string; cont
 // a managed model is listed even before it's downloaded (ready: false) so the
 // UI can offer the download; only ready entries can run a session. glossary:
 // biases recognition with the glossary.
-export function listAsrBackends(): Array<{ id: string; label: string; ready: boolean; glossary?: boolean; translates?: boolean }> {
+export function listAsrBackends(rc: RuntimeConfig): Array<{ id: string; label: string; ready: boolean; glossary?: boolean; translates?: boolean }> {
   const out: Array<{ id: string; label: string; ready: boolean; glossary?: boolean; translates?: boolean }> = [];
   if (qwenBinAvailable()) {
     for (const m of QWEN_MODELS) {
@@ -664,9 +949,9 @@ export function listAsrBackends(): Array<{ id: string; label: string; ready: boo
     }
   }
   if (localAsrAvailable(VOXTRAL_BIN, VOXTRAL_MODEL_DIR)) out.push({ id: "voxtral", label: "Voxtral (local)", ready: true });
-  if (DASHSCOPE_API_KEY) out.push({ id: "qwen-cloud", label: "Qwen ASR (Cloud)", ready: true });
-  if (OPENAI_API_KEY) out.push({ id: "openai-realtime", label: "OpenAI Realtime", ready: true });
-  if (process.env.GEMINI_API_KEY) {
+  if (rc.providers.dashscope.key) out.push({ id: "qwen-cloud", label: "Qwen ASR (Cloud)", ready: true });
+  if (rc.providers.openai.key) out.push({ id: "openai-realtime", label: "OpenAI Realtime", ready: true });
+  if (rc.providers.gemini.key) {
     out.push({ id: "gemini", label: "Gemini Live", ready: true, glossary: true });
     // translates: also produces the translation (translate backend gemini-live).
     out.push({ id: "gemini-translate", label: "Gemini Live Translate", ready: true, translates: true });
@@ -675,14 +960,14 @@ export function listAsrBackends(): Array<{ id: string; label: string; ready: boo
 }
 
 // Hints backends whose API key is set, in registry order.
-export function listHintsBackends(): HintsBackend[] {
-  return HINTS_BACKENDS.filter((b) => Boolean(process.env[b.api_key_env]));
+export function listHintsBackends(rc: RuntimeConfig): HintsBackend[] {
+  return rc.hints.filter((b) => Boolean(b.api_key));
 }
 
 // The requested backend, or with none requested the default. An unavailable
 // request is null, not a silent fallback to another engine.
-export function pickHintsBackend(requested?: string): HintsBackend | null {
-  const avail = listHintsBackends();
+export function pickHintsBackend(rc: RuntimeConfig, requested?: string): HintsBackend | null {
+  const avail = listHintsBackends(rc);
   if (requested) return avail.find((b) => b.id === requested) ?? null;
-  return avail.find((b) => b.id === HINTS_BACKEND) ?? avail[0] ?? null;
+  return avail.find((b) => b.id === rc.hintsDefault) ?? avail[0] ?? null;
 }

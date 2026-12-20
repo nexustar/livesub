@@ -14,7 +14,6 @@ import {
   ALLOWED_HOSTS,
   DATA_DIR,
   DEFAULT_TARGET_LANG,
-  GEMINI_API_KEY,
   HOST,
   PORT,
   QWEN_CHUNK_SEC_DEFAULT,
@@ -23,10 +22,14 @@ import {
   STATIC_DIR,
   qwenDevices,
   isLoopbackHost,
+  MIRROR_DEFAULTS,
+  applySettings,
   listAsrBackends,
+  listProviders,
   listTranslateBackends,
   listHintsBackends,
   pickHintsBackend,
+  resolveConfig,
   qwenBinAvailable,
   qwenUnavailable,
 } from "./config.js";
@@ -34,6 +37,7 @@ import { generateHints } from "./hints.js";
 import { cancelDownload, deleteModel, listModels, mtRouteModels, startDownload } from "./models.js";
 import { mtLangCode } from "./mt.js";
 import { liveTranslateTarget, Pipeline } from "./pipeline.js";
+import { listProviderModels } from "./providers.js";
 import { log } from "./util.js";
 
 const MIME: Record<string, string> = {
@@ -108,12 +112,12 @@ async function handleHints(req: IncomingMessage, res: ServerResponse): Promise<v
   }
   // The search engine picked in the UI; absent → the server default.
   const requested = String(body.backend ?? "").trim();
-  const backend = pickHintsBackend(requested || undefined);
+  const backend = pickHintsBackend(resolveConfig(), requested || undefined);
   if (backend === null) {
     sendJson(res, requested ? 400 : 500, {
       error: requested
         ? `hints backend ${JSON.stringify(requested)} is not available (unknown, or its API key isn't set)`
-        : "Hint generation requires GEMINI_API_KEY, ANTHROPIC_API_KEY or DEEPSEEK_API_KEY. Set one in .env and restart, " +
+        : "Hint generation requires GEMINI_API_KEY, ANTHROPIC_API_KEY or DEEPSEEK_API_KEY. Set one in .env, " +
           "or fill Scene/Glossary manually below.",
     });
     return;
@@ -260,14 +264,35 @@ const httpServer = createServer((req, res) => {
     return;
   }
   if (req.method === "GET" && path === "/api/backends") {
+    const rc = resolveConfig();
     sendJson(res, 200, {
-      asr: listAsrBackends(),
-      translate: listTranslateBackends(),
+      asr: listAsrBackends(rc),
+      translate: listTranslateBackends(rc),
       // Search engines /api/hints can use (API key set); the default first
       // pick is hints_default. Empty → the UI hides the Research row.
-      hints: listHintsBackends().map((b) => ({ id: b.id, label: b.label })),
-      hints_default: pickHintsBackend()?.id ?? null,
+      hints: listHintsBackends(rc).map((b) => ({ id: b.id, label: b.label })),
+      hints_default: pickHintsBackend(rc)?.id ?? null,
     });
+    return;
+  }
+  if (req.method === "GET" && path === "/api/providers") {
+    const rc = resolveConfig();
+    sendJson(res, 200, { managed: rc.managed, providers: listProviders(rc), mirrors: { ...rc.mirrors, hf_default: MIRROR_DEFAULTS.hf, mt_default: MIRROR_DEFAULTS.mt } });
+    return;
+  }
+  // What a service offers, asked with its key: also how the UI checks a key.
+  const providerModels = /^\/api\/providers\/([a-z0-9_-]+)\/models$/.exec(path);
+  if (req.method === "GET" && providerModels) {
+    const provider = resolveConfig().providers[providerModels[1]];
+    if (!provider) {
+      sendJson(res, 404, { error: "unknown service" });
+      return;
+    }
+    // Testing a key works with the service switched off too.
+    listProviderModels({ ...provider, key: provider.stored_key }).then(
+      (models) => sendJson(res, 200, { ok: true, models }),
+      (e) => sendJson(res, 200, { ok: false, error: e instanceof Error ? e.message : String(e) }),
+    );
     return;
   }
   if (req.method === "GET" && path === "/api/models") {
@@ -383,7 +408,9 @@ function startSession(ws: WebSocket, firstData: Buffer, preConfigAudio: Buffer[]
   // A listed-but-not-downloaded model is refused outright rather than swapped
   // for another backend behind the user's back.
   let asrBackend = String(cfg.asr_backend ?? "").trim().toLowerCase();
-  const asrList = listAsrBackends();
+  // One set of settings for the whole session, as they are now.
+  const rc = resolveConfig();
+  const asrList = listAsrBackends(rc);
   if (asrList.some((b) => b.id === asrBackend && !b.ready)) {
     ws.close(1003, `${asrBackend} model is not downloaded yet`);
     return null;
@@ -394,8 +421,10 @@ function startSession(ws: WebSocket, firstData: Buffer, preConfigAudio: Buffer[]
     ws.close(1003, "no ASR backend available — set at least one API key or local binary");
     return null;
   }
-  let translateBackend = String(cfg.translate_backend ?? "").trim().toLowerCase();
-  const trAvailable = new Set(listTranslateBackends().map((b) => b.id));
+  // Ids with a model name in them keep its case.
+  const wantTr = String(cfg.translate_backend ?? "").trim().toLowerCase();
+  let translateBackend = listTranslateBackends(rc).find((b) => b.id.toLowerCase() === wantTr)?.id ?? wantTr;
+  const trAvailable = new Set(listTranslateBackends(rc).map((b) => b.id));
   // gemini-live is the translation a gemini-translate session makes itself.
   if (asrBackend !== "gemini-translate") trAvailable.delete("gemini-live");
   // `none` is always present, so this fallback always lands somewhere.
@@ -422,8 +451,8 @@ function startSession(ws: WebSocket, firstData: Buffer, preConfigAudio: Buffer[]
 
   // Only construct the Gemini client when a chosen backend needs it.
   let gemini: GoogleGenAI | null = null;
-  if ((asrBackend === "gemini" || asrBackend === "gemini-translate" || translateBackend === "gemini") && GEMINI_API_KEY) {
-    gemini = new GoogleGenAI({ apiKey: GEMINI_API_KEY, httpOptions: { apiVersion: "v1beta" } });
+  if ((asrBackend === "gemini" || asrBackend === "gemini-translate" || rc.translate.find((b) => b.id === translateBackend)?.sdk === "gemini") && rc.providers.gemini.key) {
+    gemini = new GoogleGenAI({ apiKey: rc.providers.gemini.key, httpOptions: { apiVersion: "v1beta" } });
   }
 
   const chunk = Number(cfg.qwen_chunk_sec);
@@ -432,7 +461,7 @@ function startSession(ws: WebSocket, firstData: Buffer, preConfigAudio: Buffer[]
   const wantDevice = String(cfg.qwen_device ?? "cpu");
   const qwenDevice = qwenDevices().find((d) => d.name.toLowerCase() === wantDevice.toLowerCase())?.name ?? "cpu";
 
-  const pipeline = new Pipeline({ clientWs: ws, gemini, targetLang, sourceLang, scene, glossary, asrBackend, translateBackend, qwenChunkSec, qwenDevice });
+  const pipeline = new Pipeline({ clientWs: ws, gemini, targetLang, sourceLang, scene, glossary, asrBackend, translateBackend, qwenChunkSec, qwenDevice, config: rc });
 
   // Flush any audio that arrived before the pipeline existed, then run.
   for (const buf of preConfigAudio) pipeline.onAudio(buf);
@@ -463,9 +492,20 @@ function startSession(ws: WebSocket, firstData: Buffer, preConfigAudio: Buffer[]
 
 // ---------- startup ----------
 
+// Under the desktop app this runs in an Electron utility process. The app
+// owns the settings (its Services tab) and sends them, keys included, at
+// start and after each change; they are never written to disk here.
+const parentPort = (process as { parentPort?: { postMessage(m: unknown): void; on(ev: "message", fn: (e: { data: unknown }) => void): void } }).parentPort;
+parentPort?.on("message", (e) => {
+  const m = e.data as { type?: string; seq?: number; settings?: unknown } | null;
+  if (m?.type !== "settings") return;
+  applySettings(m.settings);
+  parentPort.postMessage({ type: "settings-applied", seq: m.seq });
+});
+
 // Keep running with no ASR backend: a local model can still be downloaded from
 // Settings, which makes one available without a restart.
-const asrAvail = listAsrBackends().filter((b) => b.ready);
+const asrAvail = listAsrBackends(resolveConfig()).filter((b) => b.ready);
 if (asrAvail.length === 0) {
   log.warning(
     qwenBinAvailable()
@@ -496,9 +536,8 @@ httpServer.listen(PORT, HOST, () => {
   const { port } = httpServer.address() as AddressInfo;
   const shown = HOST === "0.0.0.0" || HOST === "::" ? "localhost" : HOST.includes(":") ? `[${HOST}]` : HOST;
   log.info(`livesub listening on http://${shown}:${port}`);
-  // Under the desktop app this runs in an Electron utility process: tell it
-  // the port, so it can open the window.
-  (process as { parentPort?: { postMessage(m: unknown): void } }).parentPort?.postMessage({ type: "listening", port });
+  // Tell the desktop app the port, so it can open the window.
+  parentPort?.postMessage({ type: "listening", port });
   if (!isLoopbackHost(HOST)) {
     log.warning(`listening on ${HOST}: anyone who can reach port ${port} can use this server and its API keys`);
   }

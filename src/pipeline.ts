@@ -31,22 +31,15 @@ import {
   AUDIO_GATE_MIN_PEAK,
   AUDIO_GATE_PEAK,
   AUDIO_PREBUFFER_CHUNKS,
-  ASR_MODEL,
-  DASHSCOPE_API_KEY,
-  DASHSCOPE_BASE_URL,
-  DASHSCOPE_REALTIME_MODEL,
   DASHSCOPE_VAD_THRESHOLD,
   GEMINI_INTERIM_FLUSH_SEC,
   GEMINI_INTERIM_HOLDBACK_CHARS,
   HISTORY_PAIRS,
-  LIVE_TRANSLATE_MODEL,
   LIVE_TR_DRAIN_SEC,
   LIVE_TR_QUIET_PEAK,
   LIVE_TR_ROTATE_FORCE_SEC,
   LIVE_TR_WINDOW_SEC,
   LIVE_TR_SENTENCE_MAX_CHARS,
-  OPENAI_API_KEY,
-  OPENAI_REALTIME_MODEL,
   PARTIAL_HARD_FLOOR_SEC,
   PARTIAL_MIN_NEW_BYTES,
   PARTIAL_SETTLE_SEC,
@@ -56,18 +49,19 @@ import {
   SENTENCE_MAX_CHARS,
   SOFT_CUT_THRESHOLD,
   SOURCE_LANG_ISO,
-  TRANSLATE_MODEL,
   VOXTRAL_BIN,
   VOXTRAL_INTERVAL_SEC,
   VOXTRAL_MODEL_DIR,
-  anthropicThinkingOff,
-  getTranslateBackend,
+  anthropicLeastThinking,
   qwenModel,
   qwenModelDir,
   qwenModelReady,
   resolveBin,
   resolveRel,
   which,
+  resolveConfig,
+  type RuntimeConfig,
+  type TranslateBackend,
 } from "./config.js";
 import {
   PairedStreamParser,
@@ -345,6 +339,21 @@ export interface PipelineOpts {
   qwenChunkSec: number;
   // quickasr --device: cpu, or a GPU from --list-devices (picked in Settings).
   qwenDevice: string;
+  // Keys, model names and endpoints for this session; the current ones if absent.
+  config?: RuntimeConfig;
+}
+
+// What a translation service said about a failed request: its own message
+// when the SDK error carries one (Anthropic: error.error.message, OpenAI:
+// error.message), the exception text otherwise.
+function serviceErrorText(e: unknown): string {
+  const body = (e as { error?: { message?: unknown; error?: { message?: unknown } } } | null)?.error;
+  const said = body?.error?.message ?? body?.message;
+  const status = (e as { status?: unknown } | null)?.status;
+  const text = typeof said === "string" && said
+    ? (typeof status === "number" ? `${status} ${said}` : said)
+    : e instanceof Error ? e.message : String(e);
+  return text.slice(0, 300);
 }
 
 export class Pipeline {
@@ -355,6 +364,9 @@ export class Pipeline {
   private readonly scene: string;
   private readonly glossary: string;
   private readonly asrBackend: string;
+  private readonly cfg: RuntimeConfig;
+  private readonly backendCfg: TranslateBackend | null;
+  private translateErrorSent = false;
   private readonly translateBackend: string;
   private readonly qwenChunkSec: number;
   private readonly qwenDevice: string;
@@ -425,6 +437,8 @@ export class Pipeline {
     this.translateBackend = opts.translateBackend;
     this.qwenChunkSec = opts.qwenChunkSec;
     this.qwenDevice = opts.qwenDevice;
+    this.cfg = opts.config ?? resolveConfig();
+    this.backendCfg = this.cfg.translate.find((b) => b.id === this.translateBackend) ?? null;
     if (this.translateBackend === "local") {
       const src = this.sourceLang.trim().toLowerCase();
       this.mtSource = src && src !== "auto" ? mtLangCode(this.sourceLang) : null;
@@ -852,12 +866,14 @@ export class Pipeline {
   // ----- OpenAI Realtime ASR backend (gpt-realtime-whisper) -----
 
   private async openaiRealtimeAsrWorker(): Promise<void> {
-    if (!OPENAI_API_KEY) {
+    const apiKey = this.cfg.providers.openai.key;
+    const model = this.cfg.models.openaiRealtime;
+    if (!apiKey) {
       await this.safeSendJson({ type: "error", message: "OPENAI_API_KEY env var not set." });
       return;
     }
     const url = "wss://api.openai.com/v1/realtime?intent=transcription";
-    const headers = { Authorization: `Bearer ${OPENAI_API_KEY}` };
+    const headers = { Authorization: `Bearer ${apiKey}` };
 
     while (!this.stopRequested) {
       let wsErr: unknown = null;
@@ -875,7 +891,7 @@ export class Pipeline {
         });
 
         const src = (this.sourceLang || "").trim().toLowerCase();
-        const transcriptionCfg: Record<string, unknown> = { model: OPENAI_REALTIME_MODEL };
+        const transcriptionCfg: Record<string, unknown> = { model };
         if (src && src !== "auto") transcriptionCfg.language = SOURCE_LANG_ISO[src] ?? src;
         // gpt-realtime-whisper streams deltas continuously (no turn_detection);
         // our own punctuation/length cutting handles segmentation.
@@ -885,7 +901,7 @@ export class Pipeline {
             session: { type: "transcription", audio: { input: { format: { type: "audio/pcm", rate: 24000 }, transcription: transcriptionCfg } } },
           }),
         );
-        log.info(`openai-realtime: connected, model=${OPENAI_REALTIME_MODEL} lang=${transcriptionCfg.language ?? "auto"}`);
+        log.info(`openai-realtime: connected, model=${model} lang=${transcriptionCfg.language ?? "auto"}`);
         await this.safeSendJson({ type: "asr_session", state: "open" });
         if (this.asrStartedAt === 0) this.asrStartedAt = monotonic();
 
@@ -967,12 +983,14 @@ export class Pipeline {
   // ----- DashScope Qwen3-ASR-Flash-Realtime backend (cloud Qwen ASR) -----
 
   private async dashscopeAsrWorker(): Promise<void> {
-    if (!DASHSCOPE_API_KEY) {
+    const { key: apiKey, base_url: baseUrl } = this.cfg.providers.dashscope;
+    const model = this.cfg.models.dashscopeRealtime;
+    if (!apiKey) {
       await this.safeSendJson({ type: "error", message: "DASHSCOPE_API_KEY env var not set." });
       return;
     }
-    const url = `${DASHSCOPE_BASE_URL}?model=${DASHSCOPE_REALTIME_MODEL}`;
-    const headers = { Authorization: `Bearer ${DASHSCOPE_API_KEY}`, "OpenAI-Beta": "realtime=v1" };
+    const url = `${baseUrl}?model=${model}`;
+    const headers = { Authorization: `Bearer ${apiKey}`, "OpenAI-Beta": "realtime=v1" };
 
     while (!this.stopRequested) {
       let wsErr: unknown = null;
@@ -997,7 +1015,7 @@ export class Pipeline {
         if (src && src !== "auto") sessionCfg.input_audio_transcription = { language: SOURCE_LANG_ISO[src] ?? src };
         ws.send(JSON.stringify({ type: "session.update", session: sessionCfg }));
         const lang = (sessionCfg.input_audio_transcription as { language?: string } | undefined)?.language ?? "auto";
-        log.info(`dashscope: connected, model=${DASHSCOPE_REALTIME_MODEL} lang=${lang}`);
+        log.info(`dashscope: connected, model=${model} lang=${lang}`);
         await this.safeSendJson({ type: "asr_session", state: "open" });
         if (this.asrStartedAt === 0) this.asrStartedAt = monotonic();
 
@@ -1166,7 +1184,7 @@ export class Pipeline {
     if (vocab.length) transcriptionCfg.customVocabulary = vocab;
     const { session, close, closeError } = await connectLive(
       this.gemini,
-      ASR_MODEL,
+      this.cfg.models.geminiAsr,
       {
         responseModalities: [Modality.TEXT],
         inputAudioTranscription: transcriptionCfg,
@@ -1327,7 +1345,7 @@ export class Pipeline {
       const id = ++ids;
       const conn = await connectLive(
         gemini,
-        LIVE_TRANSLATE_MODEL,
+        this.cfg.models.geminiLiveTranslate,
         {
           responseModalities: [Modality.AUDIO],
           inputAudioTranscription: {},
@@ -1638,7 +1656,7 @@ export class Pipeline {
   }
 
   private async maybeTriggerPartial(): Promise<void> {
-    const backendCfg = getTranslateBackend(this.translateBackend);
+    const backendCfg = this.backendCfg;
     const sdk = backendCfg?.sdk;
     if (sdk !== "anthropic" && sdk !== "openai" && sdk !== "bergamot") return;
     // The open line as the viewer sees it.
@@ -1844,7 +1862,7 @@ export class Pipeline {
     // Paired translation — anthropic-SDK backends only, after at least one
     // prior turn, and not while another final is running: the sentence just
     // before this one may not be translated yet, so the pair would be stale.
-    const backendCfg = getTranslateBackend(this.translateBackend);
+    const backendCfg = this.backendCfg;
     const usePaired =
       backendCfg?.sdk === "anthropic" && !concurrent && this.pairedPrevSid !== null && Boolean(this.pairedPrevDst);
 
@@ -1926,7 +1944,7 @@ export class Pipeline {
     let aborted = false;
     const tStart = monotonic();
     const metrics: Metrics = { firstChunkAt: null };
-    const backendCfg = getTranslateBackend(this.translateBackend);
+    const backendCfg = this.backendCfg;
     const sdk = backendCfg?.sdk ?? "gemini";
     try {
       if (sdk === "anthropic") full = await this.translateOneClaude(sid, rev, text, history, isPartial, metrics, signal);
@@ -1939,6 +1957,16 @@ export class Pipeline {
       } else {
         failed = true;
         log.exception(`translate sid=${sid} rev=${rev} failed`, e);
+        // Once a session, in the service's words: a model that doesn't take
+        // these requests fails every sentence the same way.
+        if (!this.translateErrorSent) {
+          this.translateErrorSent = true;
+          await this.safeSendJson({
+            type: "translate_error",
+            backend: this.backendCfg?.label ?? this.translateBackend,
+            message: serviceErrorText(e),
+          });
+        }
       }
     } finally {
       const tDone = monotonic();
@@ -1984,7 +2012,7 @@ export class Pipeline {
       attempts += 1;
       const full: string[] = [];
       try {
-        const stream = await this.gemini.models.generateContentStream({ model: TRANSLATE_MODEL, contents: prompt, config });
+        const stream = await this.gemini.models.generateContentStream({ model: this.backendCfg?.model ?? this.cfg.models.geminiTranslate, contents: prompt, config });
         for await (const chunk of stream) {
           const chunkText = chunk.text;
           if (chunkText) {
@@ -2063,12 +2091,12 @@ export class Pipeline {
     metrics: Metrics,
     signal?: AbortSignal,
   ): Promise<string> {
-    const backendCfg = getTranslateBackend(this.translateBackend);
+    const backendCfg = this.backendCfg;
     if (!backendCfg || backendCfg.sdk !== "anthropic") return ""; // validator should prevent this
     const model = backendCfg.model as string;
     if (this.claude === null) {
       const apiKeyEnv = backendCfg.api_key_env;
-      const apiKey = apiKeyEnv ? process.env[apiKeyEnv] : undefined;
+      const apiKey = backendCfg.api_key;
       if (apiKeyEnv && !apiKey) {
         await this.safeSendJson({ type: "error", message: `${apiKeyEnv} env var not set.` });
         return "";
@@ -2091,7 +2119,7 @@ export class Pipeline {
           max_tokens: 512,
           system: sys,
           messages,
-          thinking: anthropicThinkingOff(model),
+          ...anthropicLeastThinking(model),
           cache_control: { type: "ephemeral" },
         };
         const stream = this.claude.messages.stream(params, signal ? { signal } : undefined);
@@ -2128,12 +2156,12 @@ export class Pipeline {
     metrics: Metrics,
     signal?: AbortSignal,
   ): Promise<string> {
-    const backendCfg = getTranslateBackend(this.translateBackend);
+    const backendCfg = this.backendCfg;
     if (!backendCfg || backendCfg.sdk !== "openai") return "";
     const model = backendCfg.model as string;
     if (this.openaiClient === null) {
       const apiKeyEnv = backendCfg.api_key_env;
-      const apiKey = apiKeyEnv ? process.env[apiKeyEnv] : undefined;
+      const apiKey = backendCfg.api_key;
       if (apiKeyEnv && !apiKey) {
         await this.safeSendJson({ type: "error", message: `${apiKeyEnv} env var not set.` });
         return "";
@@ -2192,7 +2220,7 @@ export class Pipeline {
     metrics: Metrics,
   ): Promise<{ curr: string; prevRevised: string | null }> {
     if (this.claude === null) return { curr: "", prevRevised: null };
-    const backendCfg = getTranslateBackend(this.translateBackend);
+    const backendCfg = this.backendCfg;
     if (!backendCfg || backendCfg.sdk !== "anthropic") return { curr: "", prevRevised: null };
     const model = backendCfg.model as string;
 
@@ -2216,7 +2244,7 @@ export class Pipeline {
           max_tokens: 512,
           system: sys,
           messages,
-          thinking: anthropicThinkingOff(model),
+          ...anthropicLeastThinking(model),
           cache_control: { type: "ephemeral" },
         };
         const stream = this.claude.messages.stream(params);

@@ -84,6 +84,7 @@
     <div class="settings-tabs" role="tablist">
       <button type="button" role="tab" data-tab="session" data-i18n>Session</button>
       <button type="button" role="tab" data-tab="backends" data-i18n>Backends</button>
+      <button type="button" role="tab" data-tab="services" data-i18n>Services</button>
       <button type="button" role="tab" data-tab="display" data-i18n>Display</button>
     </div>
     <div class="settings-tab-body">
@@ -174,6 +175,7 @@
         <span></span>
         <button type="button" class="secondary"></button>
       </p>
+      <p class="hint more-models"><button type="button" class="link" id="more-models" data-i18n>API keys and more models…</button></p>
     </div>
     <!-- Only when the qwen_asr binary was found. -->
     <div class="row span2 settings-section" id="models-section" hidden>
@@ -185,9 +187,46 @@
       <div id="mt-models-list"></div>
     </div>
     <p id="models-dir" class="hint row span2" hidden></p>
-    <!-- Desktop app only. -->
+    </div>
+    <!-- The services behind the cloud backends: keys, which of their models
+         the Backends tab lists. Edited in the desktop app; a server started
+         from the command line shows what its files set. -->
+    <div class="settings-tab" role="tabpanel" data-tab="services">
+    <p class="hint row span2" id="services-intro"></p>
+    <div class="row span2" id="providers-list"></div>
+    <!-- Desktop app only, as are the two below. -->
+    <div class="row span2" id="provider-add-row" hidden>
+      <button type="button" class="secondary" id="provider-add" data-i18n>Add a service…</button>
+      <form id="provider-add-form" class="provider-form" hidden>
+        <label for="provider-add-name" data-i18n>Name</label>
+        <input id="provider-add-name" type="text" placeholder="Ollama" required maxlength="40">
+        <label for="provider-add-api" data-i18n>API type</label>
+        <select id="provider-add-api">
+          <option value="openai" data-i18n>OpenAI-compatible</option>
+          <option value="anthropic" data-i18n>Anthropic-compatible</option>
+        </select>
+        <label for="provider-add-url" data-i18n>API address</label>
+        <input id="provider-add-url" type="url" placeholder="http://127.0.0.1:11434/v1" required>
+        <label for="provider-add-key"><span data-i18n>API key</span> <span class="optional" data-i18n>optional</span></label>
+        <input id="provider-add-key" type="password" autocomplete="off" spellcheck="false">
+        <div class="provider-actions">
+          <button type="submit" data-i18n>Add</button>
+          <button type="button" class="secondary" id="provider-add-cancel" data-i18n>Cancel</button>
+        </div>
+      </form>
+    </div>
+    <div class="row span2 settings-section" id="mirrors-section" hidden>
+      <h3 class="section-title" data-i18n>Model downloads</h3>
+      <p class="hint" data-i18n>Where local models are downloaded from. Set a mirror if downloads are slow or blocked.</p>
+      <div class="provider-form">
+        <label for="mirror-hf" data-i18n>Speech-to-text models</label>
+        <input id="mirror-hf" type="url" spellcheck="false">
+        <label for="mirror-mt" data-i18n>Translation models</label>
+        <input id="mirror-mt" type="url" spellcheck="false">
+      </div>
+    </div>
     <p id="desktop-config" class="hint row span2" hidden>
-      <span data-i18n>API keys go in .env in the settings folder; after editing it, restart the server.</span>
+      <span data-i18n>Advanced settings go in .env in the settings folder.</span>
       <button type="button" class="secondary" id="open-config-dir" data-i18n>Open settings folder</button>
       <button type="button" class="secondary" id="restart-server" data-i18n>Restart server</button>
     </p>

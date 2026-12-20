@@ -15,4 +15,7 @@ contextBridge.exposeInMainWorld("livesub", {
   onClickThrough: (fn) => ipcRenderer.on("click-through", (_e, on) => fn(on)),
   openConfigDir: () => ipcRenderer.send("open-config-dir"),
   restartServer: () => ipcRenderer.send("restart-server"),
+  // The Services tab. Both resolve to { ok } or { ok: false, error }.
+  saveProvider: (id, patch) => ipcRenderer.invoke("settings:provider", id, patch),
+  saveMirrors: (patch) => ipcRenderer.invoke("settings:mirrors", patch),
 });
