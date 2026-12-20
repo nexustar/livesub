@@ -6,13 +6,14 @@
 //                                └── transcript / translation events ──► client WS
 //
 // plus idleFlushLoop (0.5s tick). The landmines called out in AGENTS.md are
-// preserved verbatim: the leading-space lstrip in onTranscriptChunk, `cut <= 0`
-// in the length fallback, the qwen `--skip-silence` / `--past-text yes` flags
+// preserved verbatim: the leading-space lstrip in onTranscriptChunk, the length
+// cut that always consumes (nextSentence), the qwen `--skip-silence` / `--past-text yes` flags
 // (and no --repeat-penalty), the silent->speech pre-buffer replay, the Gemini
 // transcribe-live VAD-off + positional interim consumption, the 6-char
 // hold-back in PairedStreamParser (in prompts.ts), and the atomic-swap `ok`
 // flag on translation_done.
 
+import { appendFileSync } from "node:fs";
 import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { once } from "node:events";
@@ -48,6 +49,8 @@ import {
   OPENAI_REALTIME_MODEL,
   PARTIAL_HARD_FLOOR_SEC,
   PARTIAL_MIN_NEW_BYTES,
+  PARTIAL_SETTLE_SEC,
+  TRACE_FILE,
   QWEN_BIN,
   SENTENCE_IDLE_FLUSH_SEC,
   SENTENCE_MAX_CHARS,
@@ -72,7 +75,9 @@ import {
   buildTranslationPrompt,
   buildTranslationSystemInstruction,
   extractRetryDelay,
-  findLastPunct,
+  nextSentence,
+  stripSentenceStart,
+  splitTail,
 } from "./prompts.js";
 import { acquireEngine, detectLang, mtLangCode, mtModelReady, mtRoute, polishOutput, releaseEngine, routeKey, type MtEngine } from "./mt.js";
 import type { MtModel } from "./mt-models.js";
@@ -129,11 +134,28 @@ class AudioMeter {
   }
 }
 
-// The user-message body shared by the Claude and OpenAI translate paths.
-function partialOrPlainUser(text: string, isPartial: boolean): string {
-  return isPartial
-    ? `PARTIAL utterance — speaker is still mid-sentence, more text will arrive. Translate what is given so far:\n${text}`
-    : `Translate: ${text}`;
+// The closing turns shared by the Claude and OpenAI translate paths. A
+// partial is a line still being recognized: its end may be cut off or wrong.
+// The line's last draft goes in as an earlier turn; without it every update
+// rewords the line from its start. (Told about the draft in the same turn,
+// Haiku took "earlier part" for the previous sentence and commented on it.)
+type PartialDraft = { sid: number; src: string; out: string };
+type ChatTurn = { role: "user" | "assistant"; content: string };
+function closingTurns(text: string, isPartial: boolean, draft: PartialDraft | null): ChatTurn[] {
+  if (!isPartial) return [{ role: "user", content: `Translate: ${text}` }];
+  const ask = (line: string): string =>
+    "PARTIAL utterance from live speech recognition — the speaker is still mid-sentence, more text will arrive, " +
+    "and the end may be cut off or misrecognized. Translate what is given so far as it stands; " +
+    `output only the translation, never a comment or a question:\n${line}`;
+  if (!draft) return [{ role: "user", content: ask(text) }];
+  return [
+    { role: "user", content: ask(draft.src) },
+    { role: "assistant", content: draft.out },
+    {
+      role: "user",
+      content: `The same utterance, further along. Translate all of it, keeping your wording wherever it still fits; output only the translation:\n${text}`,
+    },
+  ];
 }
 
 // Await stdin backpressure (the analogue of `await proc.stdin.drain()`). Rejects
@@ -344,6 +366,8 @@ export class Pipeline {
   private readonly sentenceQueue = new AsyncQueue<[number, string, number] | null>();
   private history: Array<[string, string]> = [];
   private sentenceBuffer = "";
+  // Provisional text after the buffer in the last local ASR update.
+  private liveTail = "";
   // Last live line sent for onTranscriptUpdate, to skip no-op and empty-new-line sends.
   private liveSid = -1;
   private liveText = "";
@@ -365,7 +389,13 @@ export class Pipeline {
   private chunksFedToAsr = 0;
   private globalRev = 0;
   private lastPartialTime = 0;
-  private lastPartialBufLen = 0;
+  // The line the last partial translated; the line as last seen and since when.
+  private lastPartialText = "";
+  private partialSeenText = "";
+  private partialSeenAt = 0;
+  // Local ASR: the line changes once per audio chunk, tail included.
+  private chunkedUpdates = false;
+  private partialDraft: PartialDraft | null = null;
   private inFlightPartial: PartialHandle | null = null;
   private pairedPrevSid: number | null = null;
   private pairedPrevSrc = "";
@@ -375,6 +405,7 @@ export class Pipeline {
   private readonly mtTarget: string | null = null;
   private readonly mtEngines = new Map<string, MtEngine>();
   private readonly mtWarned = new Set<string>();
+  private mtMemo: { text: string; out: string } | null = null;
   // gemini-live translation, routed to sids as it streams in (see
   // onLiveTranslation): per-sid text and rev, the oldest sid still taking
   // text, and finals waiting for their sid to close.
@@ -404,6 +435,15 @@ export class Pipeline {
   // ----- audio ingest, wired to the client websocket in server.ts -----
 
   onAudio(chunk: Buffer): void {
+    if (TRACE_FILE) {
+      try {
+        // The session's audio as received (16 kHz mono s16le), to replay it.
+        if (!this.traced) this.trace({ type: "_audio", file: `${TRACE_FILE}.${this.traceId}.pcm` });
+        appendFileSync(`${TRACE_FILE}.${this.traceId}.pcm`, chunk);
+      } catch {
+        /* see trace() */
+      }
+    }
     this.audioQueue.put(chunk);
   }
 
@@ -438,7 +478,24 @@ export class Pipeline {
   // backpressures the pipeline instead of growing ws's internal send queue
   // without bound, and async send errors resolve into the catch below rather
   // than escaping as socket 'error' events.
+  private readonly traceId = Date.now().toString(36);
+  private readonly traceStart = Date.now();
+  private traced = false;
+  private trace(obj: object): void {
+    if (!TRACE_FILE) return;
+    try {
+      if (!this.traced) {
+        this.traced = true;
+        this.trace({ type: "_start", wall: this.traceStart, asr: this.asrBackend, tr: this.translateBackend });
+      }
+      appendFileSync(TRACE_FILE, `${JSON.stringify({ s: this.traceId, t: Date.now() - this.traceStart, ...obj })}\n`);
+    } catch {
+      /* a debugging aid: never in the way of captions */
+    }
+  }
+
   private async safeSendJson(obj: WsOut): Promise<void> {
+    if (obj.type !== "audio_stats") this.trace(obj);
     try {
       if (this.clientWs.readyState === WebSocket.OPEN) {
         await wsSendAsync(this.clientWs, JSON.stringify(obj));
@@ -1499,9 +1556,9 @@ export class Pipeline {
     await this.safeSendJson({ type: "transcript", sid: this.nextSid, text });
     if (this.currentSegFirstChunk === 0) this.currentSegFirstChunk = now;
     this.sentenceBuffer += text;
-    // qwen-asr emits each token as " text" with a leading space. Without this
-    // strip the length fallback's rfind(" ",0,MAX) matches index 0, dispatches
-    // nothing, and the buffer grows forever (the 445-char infinite loop).
+    // qwen-asr emits each token as " text" with a leading space, which is
+    // not part of the sentence (a length cut at that space once dispatched
+    // nothing and left the buffer growing: the 445-char infinite loop).
     if (this.sentenceBuffer.length > 0 && /^\s/u.test(this.sentenceBuffer)) {
       this.sentenceBuffer = this.sentenceBuffer.replace(/^\s+/u, "");
     }
@@ -1526,23 +1583,29 @@ export class Pipeline {
   private async onTranscriptUpdate(commit: string, tail: string): Promise<void> {
     const now = monotonic();
     if ((commit || tail) && this.currentSegFirstChunk === 0) this.currentSegFirstChunk = now;
+    this.liveTail = tail;
     if (commit) {
-      this.sentenceBuffer += commit;
-      // Same leading-space strip as onTranscriptChunk (see the note there).
-      if (/^\s/u.test(this.sentenceBuffer)) this.sentenceBuffer = this.sentenceBuffer.replace(/^\s+/u, "");
+      // The buffer starts a sentence: no leading space (see onTranscriptChunk)
+      // and no mark left over from the sentence an idle flush closed.
+      this.sentenceBuffer = stripSentenceStart(this.sentenceBuffer + commit);
       this.lastChunkTime = now;
       await this.cutSentence(true);
     }
-    const live = (this.sentenceBuffer + tail).replace(/^\s+/u, "");
+    const live = stripSentenceStart(this.sentenceBuffer + tail);
     const sid = this.nextSid;
+    this.trace({ type: "_asr", sid, committed: this.sentenceBuffer.length, commit, tail });
     if (sid === this.liveSid ? live !== this.liveText : live !== "") {
       await this.safeSendJson({ type: "transcript_replace", sid, text: live });
       this.liveSid = sid;
       this.liveText = live;
+      // The idle flush counts from the last change of the line, the tail's
+      // too: a tail that grows is speech going on, however late its commit.
+      if (this.sentenceBuffer) this.lastChunkTime = now;
     }
-    // After a cut the rest of the buffer is a new sentence; translate it
-    // now rather than at the next update, which is a chunk away.
-    if (commit) await this.maybeTriggerPartial();
+    // Translate the line as shown, provisional tail included: committed text
+    // trails the tail by a chunk or more, and the next update is a chunk away.
+    this.chunkedUpdates = true;
+    await this.maybeTriggerPartial();
   }
 
   // Dispatch a sentence from sentenceBuffer if a boundary is present. Returns
@@ -1554,45 +1617,19 @@ export class Pipeline {
       if (syncClient) await this.safeSendJson({ type: "transcript_replace", sid: this.nextSid, text: sentence });
       await this.dispatchSentence(sentence);
     };
-    // 1) hard-punctuation cut — preferred boundary.
-    let idx = findLastPunct(this.sentenceBuffer, false);
-    if (idx >= 0) {
-      const sentence = this.sentenceBuffer.slice(0, idx + 1).trim();
-      if (sentence) {
-        this.sentenceBuffer = this.sentenceBuffer.slice(idx + 1);
-        await dispatch(sentence);
-        return true;
-      }
-    }
     // gemini-live translation closes a sentence at a sentence end in the
     // translation, so a source cut anywhere else leaves the split to the
-    // time window: no soft cut, and a longer length cap.
+    // time window: no clause cut, and a longer length cap.
     const liveTr = this.translateBackend === "gemini-live";
-    const maxChars = liveTr ? LIVE_TR_SENTENCE_MAX_CHARS : SENTENCE_MAX_CHARS;
-    // 2) soft-punctuation cut once the buffer is long enough.
-    if (!liveTr && this.sentenceBuffer.length >= SOFT_CUT_THRESHOLD) {
-      idx = findLastPunct(this.sentenceBuffer, true);
-      if (idx >= 0) {
-        const sentence = this.sentenceBuffer.slice(0, idx + 1).trim();
-        if (sentence) {
-          this.sentenceBuffer = this.sentenceBuffer.slice(idx + 1);
-          await dispatch(sentence);
-          return true;
-        }
-      }
-    }
-    // 3) length fallback — hard cap buffer growth.
-    if (this.sentenceBuffer.length >= maxChars) {
-      let cut = this.sentenceBuffer.lastIndexOf(" ", maxChars - 1);
-      // cut <= 0 (not just < 0): a lone space at position 0 would slice [:0]
-      // and dispatch nothing, stalling. Cut at the cap instead.
-      if (cut <= 0) cut = maxChars;
-      const sentence = this.sentenceBuffer.slice(0, cut).trim();
-      this.sentenceBuffer = this.sentenceBuffer.slice(cut);
-      if (sentence) await dispatch(sentence);
-      return true;
-    }
-    return false;
+    const cut = nextSentence(
+      this.sentenceBuffer,
+      liveTr ? 0 : SOFT_CUT_THRESHOLD,
+      liveTr ? LIVE_TR_SENTENCE_MAX_CHARS : SENTENCE_MAX_CHARS,
+    );
+    if (!cut) return false;
+    this.sentenceBuffer = cut.rest;
+    if (cut.sentence) await dispatch(cut.sentence);
+    return true;
   }
 
   private nextRev(): number {
@@ -1604,20 +1641,28 @@ export class Pipeline {
     const backendCfg = getTranslateBackend(this.translateBackend);
     const sdk = backendCfg?.sdk;
     if (sdk !== "anthropic" && sdk !== "openai" && sdk !== "bergamot") return;
-    const textNow = this.sentenceBuffer.trim();
-    if (!textNow) return;
+    // The open line as the viewer sees it.
+    const textNow = (this.liveTail ? stripSentenceStart(this.sentenceBuffer + this.liveTail) : this.sentenceBuffer).trim();
     const now = monotonic();
+    if (textNow !== this.partialSeenText) {
+      this.partialSeenText = textNow;
+      this.partialSeenAt = now;
+    }
+    const last = this.lastPartialText;
+    if (!textNow || textNow === last) return;
     // Hard floor bounds API call rate; below ~400ms is imperceptible anyway.
     if (now - this.lastPartialTime < PARTIAL_HARD_FLOOR_SEC) return;
     // vsync gate: drop the trigger if the previous partial is still in flight;
-    // the next ASR event after completion picks it up.
+    // its completion and the idle loop's tick pick the line up again.
     if (this.inFlightPartial && !this.inFlightPartial.done) return;
-    // UTF-8 bytes (not code points) — ASCII 1B, CJK 3B; keeps a consistent
-    // "fire on ~a phrase of new content" semantics across languages.
-    const bufBytes = Buffer.byteLength(this.sentenceBuffer, "utf8");
-    if (bufBytes - this.lastPartialBufLen < PARTIAL_MIN_NEW_BYTES) return;
+    // At once for a chunk's update, for a rewrite of translated text, and for
+    // a phrase of new text (UTF-8 bytes, not code points: ASCII 1, CJK 3);
+    // a smaller change waits until the line stands still.
+    const grown = Buffer.byteLength(textNow, "utf8") - Buffer.byteLength(last, "utf8");
+    const eager = this.chunkedUpdates || !textNow.startsWith(last) || grown >= PARTIAL_MIN_NEW_BYTES;
+    if (!eager && now - this.partialSeenAt < PARTIAL_SETTLE_SEC) return;
     this.lastPartialTime = now;
-    this.lastPartialBufLen = bufBytes;
+    this.lastPartialText = textNow;
     const sid = this.nextSid;
     const rev = this.nextRev();
     const snapshot = textNow;
@@ -1628,16 +1673,22 @@ export class Pipeline {
     void this.runPartial(sid, rev, snapshot, historySnapshot, ac.signal).finally(() => {
       handle.done = true;
       // A trigger dropped while this was in flight would otherwise wait for
-      // the next ASR update, which with local qwen is a whole chunk away.
+      // the next ASR update or the idle loop's tick.
       if (!this.stopRequested && !ac.signal.aborted && this.inFlightPartial === handle && this.nextSid === sid) {
         void this.maybeTriggerPartial();
       }
     });
   }
 
+  // The open line's last finished draft, for the next one to continue.
+  private draftOf(sid: number): PartialDraft | null {
+    return this.partialDraft?.sid === sid ? this.partialDraft : null;
+  }
+
   private async runPartial(sid: number, rev: number, text: string, history: Array<[string, string]>, signal: AbortSignal): Promise<void> {
     try {
-      await this.translateStreaming(sid, rev, text, history, true, false, signal);
+      const out = await this.translateStreaming(sid, rev, text, history, true, false, signal);
+      if (out) this.partialDraft = { sid, src: text, out };
     } catch (e) {
       if (signal.aborted || e instanceof AbortError) return;
       log.exception(`partial translation failed sid=${sid} rev=${rev}`, e);
@@ -1646,14 +1697,35 @@ export class Pipeline {
 
   private async finalizePendingSentence(): Promise<void> {
     const rest = this.sentenceBuffer.trim();
+    // The local ASR holds a sentence's final mark back as provisional until
+    // speech goes on; the sentence closed here takes it along, as displayed.
+    // Provisional text after it is not part of the sentence: it moves to the
+    // next line, or the viewer reads it on this line and, once committed,
+    // again on the next.
+    const { end, rest: next } = rest ? splitTail(this.liveTail) : { end: "", rest: "" };
     this.sentenceBuffer = "";
+    this.liveTail = next;
     this.lastChunkTime = 0;
-    if (rest) await this.dispatchSentence(rest);
+    if (!rest) return;
+    const sentence = rest + end;
+    if (this.liveSid === this.nextSid && this.liveText !== sentence) {
+      await this.safeSendJson({ type: "transcript_replace", sid: this.nextSid, text: sentence });
+    }
+    await this.dispatchSentence(sentence);
+    const live = stripSentenceStart(next);
+    if (live) {
+      await this.safeSendJson({ type: "transcript_replace", sid: this.nextSid, text: live });
+      this.liveSid = this.nextSid;
+      this.liveText = live;
+      await this.maybeTriggerPartial();
+    }
   }
 
   private async idleFlushLoop(): Promise<void> {
     while (!this.stopRequested) {
       await sleep(0.5);
+      // A change too small to translate at once, and the speaker then paused.
+      await this.maybeTriggerPartial();
       if (this.lastChunkTime === 0) continue;
       if (!this.sentenceBuffer.trim()) continue;
       const idle = monotonic() - this.lastChunkTime;
@@ -1683,7 +1755,7 @@ export class Pipeline {
     if (this.inFlightPartial && !this.inFlightPartial.done) this.inFlightPartial.ac.abort();
     this.inFlightPartial = null;
     this.lastPartialTime = 0;
-    this.lastPartialBufLen = 0;
+    this.lastPartialText = "";
     const rev = this.nextRev();
     await this.safeSendJson({ type: "transcript_done", sid });
     await this.safeSendJson({ type: "translation_start", sid });
@@ -1882,9 +1954,10 @@ export class Pipeline {
         await this.safeSendJson({ type: "translation", sid, rev, text: placeholder });
         full = placeholder;
       }
-      // ok=False signals the inner stream raised; the client uses it to avoid
+      // ok=False signals the inner stream raised or was cancelled (a draft cut
+      // short when its sentence closed); the client uses it to avoid
       // clobbering good visible dst with an empty/half pendingDst.
-      await this.safeSendJson({ type: "translation_done", sid, rev, final: isFinal, ok: !failed });
+      await this.safeSendJson({ type: "translation_done", sid, rev, final: isFinal, ok: !failed && !aborted });
     }
     if (aborted) throw new AbortError();
     return full;
@@ -1943,14 +2016,20 @@ export class Pipeline {
     const route = from ? mtRoute(from, to) : null;
     let out = text;
     if (route && route.length > 0 && route.every(mtModelReady)) {
-      const engine = this.mtEngine(route);
-      try {
-        out = polishOutput(await engine.translate(text), to);
-      } catch (e) {
-        // A dead engine stays dead; the next sentence starts a new one.
-        this.mtEngines.delete(engine.key);
-        releaseEngine(engine);
-        throw e;
+      // A line that closes as its last draft read keeps that translation.
+      if (this.mtMemo?.text === text) {
+        out = this.mtMemo.out;
+      } else {
+        const engine = this.mtEngine(route);
+        try {
+          out = polishOutput(await engine.translate(text), to);
+        } catch (e) {
+          // A dead engine stays dead; the next sentence starts a new one.
+          this.mtEngines.delete(engine.key);
+          releaseEngine(engine);
+          throw e;
+        }
+        this.mtMemo = { text, out };
       }
     } else if (route?.length !== 0) {
       const what = `${from ?? "unknown"}-${to}`;
@@ -1998,7 +2077,7 @@ export class Pipeline {
     }
 
     const sys = buildTranslationSystemInstruction(this.targetLang, this.sourceLang, this.scene, this.glossary);
-    const messages = this.buildClaudeMessages(history, text, isPartial);
+    const messages = this.buildClaudeMessages(history, text, isPartial, this.draftOf(sid));
 
     let attempts = 0;
     const maxAttempts = 2;
@@ -2068,7 +2147,7 @@ export class Pipeline {
       messages.push({ role: "user", content: `Translate: ${s}` });
       messages.push({ role: "assistant", content: d });
     }
-    messages.push({ role: "user", content: partialOrPlainUser(text, isPartial) });
+    messages.push(...closingTurns(text, isPartial, this.draftOf(sid)));
 
     let attempts = 0;
     const maxAttempts = 2;
@@ -2188,13 +2267,13 @@ export class Pipeline {
     return { curr, prevRevised };
   }
 
-  private buildClaudeMessages(history: Array<[string, string]>, text: string, isPartial: boolean): Anthropic.MessageParam[] {
+  private buildClaudeMessages(history: Array<[string, string]>, text: string, isPartial: boolean, draft: PartialDraft | null): Anthropic.MessageParam[] {
     const messages: Anthropic.MessageParam[] = [];
     for (const [s, d] of history) {
       messages.push({ role: "user", content: `Translate: ${s}` });
       messages.push({ role: "assistant", content: d });
     }
-    messages.push({ role: "user", content: partialOrPlainUser(text, isPartial) });
+    messages.push(...closingTurns(text, isPartial, draft));
     return messages;
   }
 

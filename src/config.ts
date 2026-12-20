@@ -230,12 +230,16 @@ export const HINTS_BACKENDS: HintsBackend[] = [
 export const DEFAULT_TARGET_LANG = "Chinese (Simplified)";
 export const HISTORY_PAIRS = 5;
 
-// Sentence-boundary fallbacks when no .!?。！？ shows up:
+// Sentence-boundary fallbacks when no .!?。！？ shows up. Lengths are in CJK
+// characters, a letter counting half (prompts.ts textUnits):
 export const SENTENCE_MAX_CHARS = 50;
 export const SENTENCE_IDLE_FLUSH_SEC = 5.0;
 // Intra-sentence partial translation pacing (anthropic-/openai-SDK and local backends).
+// MIN_NEW_BYTES applies to token streams; a local ASR update is translated as it comes.
 export const PARTIAL_HARD_FLOOR_SEC = 0.4;
 export const PARTIAL_MIN_NEW_BYTES = 24;
+// A smaller change is translated once the line has stood still this long.
+export const PARTIAL_SETTLE_SEC = 0.8;
 
 // Gemini interim consumption: hold back the hypothesis tail (in-place rewrites
 // cluster in the last ~15 chars; forwarding them eagerly duplicates text) and
@@ -290,6 +294,9 @@ export const MT_ENDPOINT = env("MT_ENDPOINT", MT_BASE_URL).replace(/\/+$/, "");
 // Listen address (CLI --host / --port). Loopback by default, as anyone who
 // can reach the port can spend the API keys; 0.0.0.0 opens it to the LAN.
 // Port 0 takes a free one.
+// Debugging: every event sent to a client is appended here as a JSON line
+// (session id, ms since its start), to measure caption timing afterwards.
+export const TRACE_FILE = env("LIVESUB_TRACE").trim();
 export const HOST = env("LIVESUB_HOST").trim() || "127.0.0.1";
 export const PORT = (() => {
   const raw = env("LIVESUB_PORT", "1222").trim();
@@ -519,7 +526,8 @@ export const STATIC_DIR = process.env.LIVESUB_STATIC_DIR || join(PKG_DIR, "stati
 export const SENTENCE_PUNCT = ".!?。！？\n";
 // Soft punctuation: cut here only when the buffer is already getting long.
 export const SENTENCE_PUNCT_SOFT = ",;、，；";
-// Once buffer reaches this length, allow soft-punct cuts.
+// Once buffer reaches this length (CJK characters, a letter counting half),
+// allow soft-punct cuts.
 export const SOFT_CUT_THRESHOLD = 30;
 
 // ---------- availability helpers ----------
