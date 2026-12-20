@@ -62,6 +62,6 @@
     "typescript": "^5.6.0"
   },
   "optionalDependencies": {
-    "quickasr": "^0.6.0"
+    "quickasr": "^0.7.0"
   }
 }
