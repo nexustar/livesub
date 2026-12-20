@@ -6,6 +6,7 @@
 // Usage: node scripts/test-e2e-ws.mjs [16k-mono .wav or .raw]   (server must be running)
 // Env: ASR=gemini (default) | gemini-translate | ...   TR=none (default) | gemini-live | ...
 //      TARGET="Chinese (Simplified)"   SRC=auto   PORT=1222   QUIET=1 (only the summary)
+//      Local ASR: DEVICE=cpu (default) | a GPU name   CHUNK=2 (--stream-chunk-sec)
 
 import { readFileSync } from "node:fs";
 import WebSocket from "ws";
@@ -36,6 +37,8 @@ ws.on("open", () => {
       target_lang: process.env.TARGET ?? "Chinese (Simplified)",
       scene: "",
       glossary: "",
+      qwen_device: process.env.DEVICE ?? "cpu",
+      qwen_chunk_sec: Number(process.env.CHUNK ?? 2),
     }),
   );
   // 100 ms frames, realtime pacing — same shape as the browser worklet feed.

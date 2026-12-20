@@ -254,8 +254,19 @@ export const LIVE_TR_ROTATE_FORCE_SEC = 20;
 export const LIVE_TR_QUIET_PEAK = 1500;
 export const LIVE_TR_DRAIN_SEC = 3;
 
-// Audio gate: skip chunks whose absolute peak is below this (synthetic silence).
+// Audio gate: chunks whose absolute peak is below the threshold are not sent
+// (silence, so the local ASR sees a pause). The threshold is AUDIO_GATE_PEAK,
+// lowered for a quiet source to AUDIO_GATE_LEVEL_SHARE of its level (the
+// loudest chunk so far, halving every AUDIO_GATE_LEVEL_HALF_SEC) but not under
+// AUDIO_GATE_MIN_PEAK: at a fixed 200 a source at a twentieth of full volume
+// lost a quarter of its speech (CER 26% instead of 13%).
 export const AUDIO_GATE_PEAK = 200;
+export const AUDIO_GATE_LEVEL_SHARE = 0.04;
+export const AUDIO_GATE_MIN_PEAK = 12;
+export const AUDIO_GATE_LEVEL_HALF_SEC = 30;
+// Chunks still sent after the last loud one. The end of a sentence is often
+// soft ("...んですよ") and, followed by a pause, was dropped.
+export const AUDIO_GATE_HANG_CHUNKS = 8;
 // Pre-buffer length (in 40ms chunks) replayed on silent->speech transition.
 export const AUDIO_PREBUFFER_CHUNKS = 12;
 

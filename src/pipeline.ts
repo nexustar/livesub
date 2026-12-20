@@ -24,6 +24,10 @@ import OpenAI from "openai";
 import { GoogleGenAI, Modality, ThinkingLevel, type LiveServerMessage, type Session } from "@google/genai";
 
 import {
+  AUDIO_GATE_HANG_CHUNKS,
+  AUDIO_GATE_LEVEL_HALF_SEC,
+  AUDIO_GATE_LEVEL_SHARE,
+  AUDIO_GATE_MIN_PEAK,
   AUDIO_GATE_PEAK,
   AUDIO_PREBUFFER_CHUNKS,
   ASR_MODEL,
@@ -633,6 +637,10 @@ export class Pipeline {
 
     const prebuffer: Buffer[] = [];
     let prevGated = true;
+    // Gate state: the source's level and the chunks left to send after speech.
+    const levelDecay = 0.5 ** (0.04 / AUDIO_GATE_LEVEL_HALF_SEC);
+    let level = 0;
+    let hang = 0;
     const meter = new AudioMeter();
     const ac = new AbortController();
 
@@ -649,7 +657,14 @@ export class Pipeline {
           this.statsChunks += 1;
           this.statsBytes += chunk.length;
           const peak = chunkPeak(chunk);
-          const gated = peak < AUDIO_GATE_PEAK;
+          level = Math.max(level * levelDecay, peak);
+          const threshold = Math.max(AUDIO_GATE_MIN_PEAK, Math.min(AUDIO_GATE_PEAK, AUDIO_GATE_LEVEL_SHARE * level));
+          let gated = peak < threshold;
+          if (!gated) hang = AUDIO_GATE_HANG_CHUNKS;
+          else if (hang > 0) {
+            hang -= 1;
+            gated = false;
+          }
           prebuffer.push(chunk); // unsent chunks only — replayed at next onset
           if (prebuffer.length > AUDIO_PREBUFFER_CHUNKS) prebuffer.shift();
           if (!gated) this.chunksFedToAsr += 1;
