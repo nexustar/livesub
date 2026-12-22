@@ -48,7 +48,7 @@ mac:
     NSMicrophoneUsageDescription: LiveSub captions what the microphone hears.
     NSAudioCaptureUsageDescription: LiveSub captions the sound this computer plays.
 # Mac App Store (electron-builder --mac mas, or mas-dev to try the sandbox
-# locally). Not built by CI yet.
+# locally). Release tags build, upload and submit it (release.yml).
 mas:
   hardenedRuntime: false
   entitlements: desktop/build/entitlements.mas.plist
