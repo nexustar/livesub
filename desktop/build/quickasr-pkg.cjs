@@ -11,9 +11,11 @@ const { Arch } = require("electron-builder");
 const ROOT = join(__dirname, "..", "..");
 const SCOPE = "@quickasr";
 
-// "darwin-arm64", "win32-x64", ...: the package for this target.
+// "darwin-arm64", "win32-x64", ...: the package for this target. A Mac App
+// Store build ("mas") runs the macOS binary.
 function targetKey(electronPlatformName, arch) {
-  return `${electronPlatformName}-${Arch[arch]}`;
+  const platform = electronPlatformName === "mas" ? "darwin" : electronPlatformName;
+  return `${platform}-${Arch[arch]}`;
 }
 
 // Puts @quickasr/<key> into the project's node_modules when npm didn't
