@@ -174,16 +174,116 @@ export function buildTranslationPrompt(sentence: string, history: Array<[string,
 
 // ---------- helpers ----------
 
-// Last index of any sentence-ending punctuation in text, or -1. With
-// includeSoft, commas/semicolons (EN/JP/ZH) also count.
-export function findLastPunct(text: string, includeSoft = false): number {
-  const chars = SENTENCE_PUNCT + (includeSoft ? SENTENCE_PUNCT_SOFT : "");
-  let last = -1;
-  for (const p of chars) {
-    const i = text.lastIndexOf(p);
-    if (i > last) last = i;
+// ---------- sentence cutting ----------
+
+// Closing quotes and brackets that belong to the sentence they follow.
+const CLOSERS = "」』\"'”’）)";
+const WIDE = /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]/u;
+const isDigit = (c: string | undefined): boolean => c !== undefined && c >= "0" && c <= "9";
+
+// Length in CJK characters: the cut thresholds were tuned on Japanese and
+// Chinese, where a character carries about what two letters do. Counted in
+// UTF-16 units, English was cut at every comma past 30 letters and in the
+// middle of a clause at 50.
+export function textUnits(text: string): number {
+  let n = 0;
+  for (const c of text) n += WIDE.test(c) || c.length > 1 ? 1 : 0.5;
+  return n;
+}
+
+// Index after the last sentence-ending (with soft: or clause-ending) mark of
+// text and its closing quotes, or -1. A period or comma inside a number
+// ("3.5", "1,000") is none, nor is one that ends the text after a digit: the
+// rest of the number may be in the next chunk. Between two quoted lines
+// (」「) is a clause end: dialogue is often transcribed without any 。.
+function lastBreak(text: string, soft: boolean): number {
+  const marks = soft ? SENTENCE_PUNCT + SENTENCE_PUNCT_SOFT : SENTENCE_PUNCT;
+  for (let i = text.length - 1; i >= 0; i--) {
+    const c = text[i]!;
+    if (soft && (c === "」" || c === "』") && (text[i + 1] === "「" || text[i + 1] === "『")) return i + 1;
+    if (!marks.includes(c)) continue;
+    if ((c === "." || c === ",") && isDigit(text[i - 1]) && (i + 1 === text.length || isDigit(text[i + 1]))) continue;
+    let end = i + 1;
+    while (end < text.length && CLOSERS.includes(text[end]!)) end++;
+    return end;
   }
-  return last;
+  return -1;
+}
+
+let wordSegmenter: Intl.Segmenter | null = null;
+
+// Where a text with no usable punctuation is cut once it is too long: the
+// last space before the limit, or (Japanese, Chinese: no spaces) the last
+// word boundary, so that no word is split between two translations.
+function lengthBreak(text: string, maxUnits: number): number {
+  let limit = 0;
+  let units = 0;
+  for (const c of text) {
+    units += WIDE.test(c) || c.length > 1 ? 1 : 0.5;
+    if (units > maxUnits) break;
+    limit += c.length;
+  }
+  const space = text.lastIndexOf(" ", limit - 1);
+  if (space >= limit / 2) return space;
+  wordSegmenter ??= new Intl.Segmenter(undefined, { granularity: "word" });
+  let cut = 0;
+  for (const seg of wordSegmenter.segment(text.slice(0, limit + 16))) {
+    if (seg.index > limit) break;
+    if (seg.index >= limit / 2) cut = seg.index;
+  }
+  return cut > 0 ? cut : limit;
+}
+
+export type SentenceCut = { sentence: string; rest: string; why: "hard" | "soft" | "length" };
+
+// The next sentence to dispatch from the transcript buffer, if it holds one:
+// up to the last sentence end; else, once softUnits long, up to the last
+// clause end that leaves at least a third of that (not a stray "あの、");
+// else, once maxUnits long, up to a word boundary. softUnits 0: no clause cut.
+export function nextSentence(buffer: string, softUnits: number, maxUnits: number): SentenceCut | null {
+  const take = (end: number, why: SentenceCut["why"]): SentenceCut | null => {
+    const sentence = buffer.slice(0, end).trim();
+    return sentence ? { sentence, rest: buffer.slice(end), why } : null;
+  };
+  let end = lastBreak(buffer, false);
+  if (end > 0) {
+    const cut = take(end, "hard");
+    if (cut) return cut;
+  }
+  const units = textUnits(buffer);
+  if (softUnits > 0 && units >= softUnits) {
+    end = lastBreak(buffer, true);
+    if (end > 0 && textUnits(buffer.slice(0, end)) >= softUnits / 3) {
+      const cut = take(end, "soft");
+      if (cut) return cut;
+    }
+  }
+  if (units >= maxUnits) {
+    end = lengthBreak(buffer, maxUnits);
+    // A buffer of one space would give nothing and stall: cut at the limit.
+    return take(end, "length") ?? { sentence: "", rest: buffer.slice(end || buffer.length), why: "length" };
+  }
+  return null;
+}
+
+// What a new sentence cannot start with: the space quickasr puts before each
+// token, and punctuation left over from the sentence before (the local ASR
+// commits a sentence's final mark with the next speech, by which time an idle
+// flush may have closed it).
+export function stripSentenceStart(buffer: string): string {
+  let i = 0;
+  while (i < buffer.length && (/\s/u.test(buffer[i]!) || (SENTENCE_PUNCT + SENTENCE_PUNCT_SOFT + CLOSERS).includes(buffer[i]!))) i++;
+  return i ? buffer.slice(i) : buffer;
+}
+
+// A provisional tail split for a sentence that closes now: the sentence-ending
+// marks it starts with ("。", "!?") end the sentence, what follows is the
+// start of the next.
+export function splitTail(tail: string): { end: string; rest: string } {
+  const t = tail.trimStart();
+  let i = 0;
+  while (i < t.length && i < 4 && t[i] !== "\n" && (SENTENCE_PUNCT + CLOSERS).includes(t[i]!)) i++;
+  return { end: t.slice(0, i), rest: t.slice(i) };
 }
 
 // Incrementally parses the paired response <d>…</d><curr>…</curr><prev>…</prev>.

@@ -6,13 +6,14 @@
 //                                └── transcript / translation events ──► client WS
 //
 // plus idleFlushLoop (0.5s tick). The landmines called out in AGENTS.md are
-// preserved verbatim: the leading-space lstrip in onTranscriptChunk, `cut <= 0`
-// in the length fallback, the qwen `--skip-silence` / `--past-text yes` flags
+// preserved verbatim: the leading-space lstrip in onTranscriptChunk, the length
+// cut that always consumes (nextSentence), the qwen `--skip-silence` / `--past-text yes` flags
 // (and no --repeat-penalty), the silent->speech pre-buffer replay, the Gemini
 // transcribe-live VAD-off + positional interim consumption, the 6-char
 // hold-back in PairedStreamParser (in prompts.ts), and the atomic-swap `ok`
 // flag on translation_done.
 
+import { appendFileSync } from "node:fs";
 import { spawn, type ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { once } from "node:events";
@@ -24,37 +25,43 @@ import OpenAI from "openai";
 import { GoogleGenAI, Modality, ThinkingLevel, type LiveServerMessage, type Session } from "@google/genai";
 
 import {
+  AUDIO_GATE_HANG_CHUNKS,
+  AUDIO_GATE_LEVEL_HALF_SEC,
+  AUDIO_GATE_LEVEL_SHARE,
+  AUDIO_GATE_MIN_PEAK,
   AUDIO_GATE_PEAK,
   AUDIO_PREBUFFER_CHUNKS,
-  ASR_MODEL,
-  DASHSCOPE_API_KEY,
-  DASHSCOPE_BASE_URL,
-  DASHSCOPE_REALTIME_MODEL,
   DASHSCOPE_VAD_THRESHOLD,
   GEMINI_INTERIM_FLUSH_SEC,
   GEMINI_INTERIM_HOLDBACK_CHARS,
   HISTORY_PAIRS,
-  OPENAI_API_KEY,
-  OPENAI_REALTIME_MODEL,
+  LIVE_TR_DRAIN_SEC,
+  LIVE_TR_QUIET_PEAK,
+  LIVE_TR_ROTATE_FORCE_SEC,
+  LIVE_TR_WINDOW_SEC,
+  LIVE_TR_SENTENCE_MAX_CHARS,
   PARTIAL_HARD_FLOOR_SEC,
   PARTIAL_MIN_NEW_BYTES,
+  PARTIAL_SETTLE_SEC,
+  TRACE_FILE,
   QWEN_BIN,
   SENTENCE_IDLE_FLUSH_SEC,
   SENTENCE_MAX_CHARS,
   SOFT_CUT_THRESHOLD,
   SOURCE_LANG_ISO,
-  TRANSLATE_MODEL,
   VOXTRAL_BIN,
   VOXTRAL_INTERVAL_SEC,
   VOXTRAL_MODEL_DIR,
-  anthropicThinkingOff,
-  getTranslateBackend,
+  anthropicLeastThinking,
   qwenModel,
   qwenModelDir,
   qwenModelReady,
   resolveBin,
   resolveRel,
   which,
+  resolveConfig,
+  type RuntimeConfig,
+  type TranslateBackend,
 } from "./config.js";
 import {
   PairedStreamParser,
@@ -62,7 +69,9 @@ import {
   buildTranslationPrompt,
   buildTranslationSystemInstruction,
   extractRetryDelay,
-  findLastPunct,
+  nextSentence,
+  stripSentenceStart,
+  splitTail,
 } from "./prompts.js";
 import { acquireEngine, detectLang, mtLangCode, mtModelReady, mtRoute, polishOutput, releaseEngine, routeKey, type MtEngine } from "./mt.js";
 import type { MtModel } from "./mt-models.js";
@@ -119,11 +128,28 @@ class AudioMeter {
   }
 }
 
-// The user-message body shared by the Claude and OpenAI translate paths.
-function partialOrPlainUser(text: string, isPartial: boolean): string {
-  return isPartial
-    ? `PARTIAL utterance — speaker is still mid-sentence, more text will arrive. Translate what is given so far:\n${text}`
-    : `Translate: ${text}`;
+// The closing turns shared by the Claude and OpenAI translate paths. A
+// partial is a line still being recognized: its end may be cut off or wrong.
+// The line's last draft goes in as an earlier turn; without it every update
+// rewords the line from its start. (Told about the draft in the same turn,
+// Haiku took "earlier part" for the previous sentence and commented on it.)
+type PartialDraft = { sid: number; src: string; out: string };
+type ChatTurn = { role: "user" | "assistant"; content: string };
+function closingTurns(text: string, isPartial: boolean, draft: PartialDraft | null): ChatTurn[] {
+  if (!isPartial) return [{ role: "user", content: `Translate: ${text}` }];
+  const ask = (line: string): string =>
+    "PARTIAL utterance from live speech recognition — the speaker is still mid-sentence, more text will arrive, " +
+    "and the end may be cut off or misrecognized. Translate what is given so far as it stands; " +
+    `output only the translation, never a comment or a question:\n${line}`;
+  if (!draft) return [{ role: "user", content: ask(text) }];
+  return [
+    { role: "user", content: ask(draft.src) },
+    { role: "assistant", content: draft.out },
+    {
+      role: "user",
+      content: `The same utterance, further along. Translate all of it, keeping your wording wherever it still fits; output only the translation:\n${text}`,
+    },
+  ];
 }
 
 // Await stdin backpressure (the analogue of `await proc.stdin.drain()`). Rejects
@@ -184,6 +210,118 @@ function connectWs(url: string, headers: Record<string, string>): Promise<WebSoc
   });
 }
 
+// live.connect doesn't settle when the server closes during setup (a bad key,
+// or "1011 You exceeded your current quota" with too many concurrent sessions
+// on the project, ~6 in 2026-12): race it against the close callback and a timeout so the worker
+// can report and retry instead of hanging.
+async function connectLive(
+  gemini: GoogleGenAI,
+  model: string,
+  config: Record<string, unknown>,
+  // Every message, then null once the session has closed.
+  onMessage: (m: LiveServerMessage | null) => void,
+): Promise<{ session: Session; close: () => void; closeError: () => Error | null }> {
+  let opened = false;
+  // An abnormal close of the open session (quota: 1011), so the worker can
+  // back off instead of reopening in a tight loop.
+  let closeErr: Error | null = null;
+  let closing = false;
+  let fail!: (e: Error) => void;
+  const failP = new Promise<never>((_, rej) => (fail = rej));
+  let timer: NodeJS.Timeout | undefined;
+  const timeoutP = new Promise<never>((_, rej) => {
+    timer = setTimeout(() => rej(new Error(`${model}: setup timed out`)), 15000);
+  });
+  const connectP = gemini.live.connect({
+    model,
+    config,
+    callbacks: {
+      onopen: () => {},
+      onmessage: (m: LiveServerMessage) => onMessage(m),
+      onerror: (e) => {
+        if (!opened) return fail(new Error(`${model}: ${e.message ?? String(e)}`));
+        log.exception("gemini live: error", e);
+        onMessage(null);
+      },
+      onclose: (e) => {
+        if (!opened) return fail(new Error(`${model}: closed during setup (${e.code} ${e.reason})`));
+        if (!closing && e.code !== 1000) {
+          closeErr = new Error(`${model}: closed (${e.code} ${e.reason})`);
+          log.warning(closeErr.message);
+        }
+        onMessage(null);
+      },
+    },
+  });
+  // Connected after we gave up: don't leak the session.
+  let gaveUp = false;
+  void connectP.then(
+    (s) => {
+      if (gaveUp) s.close();
+    },
+    () => {},
+  );
+  try {
+    let session: Session;
+    try {
+      session = await Promise.race([connectP, failP, timeoutP]);
+    } catch (e) {
+      gaveUp = true;
+      throw e;
+    }
+    opened = true;
+    const close = () => {
+      closing = true;
+      try {
+        session.close();
+      } catch {
+        /* ignore */
+      }
+    };
+    return { session, close, closeError: () => closeErr };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Gemini Live writes Japanese and Chinese with spaces between words ("お 願い
+// し ます 。"). Drop whitespace between two such characters; Korean and Latin
+// keep theirs. Streaming: trailing whitespace waits for the next chunk.
+const CJ_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\u3000-\u303f\uff00-\uffef\u30fc]/u;
+class CjSpaceJoiner {
+  private prev = "";
+  private ws = "";
+  push(text: string): string {
+    let out = "";
+    for (const ch of text) {
+      if (/\s/u.test(ch)) {
+        this.ws += ch;
+        continue;
+      }
+      if (this.ws && !(CJ_CHAR.test(this.prev) && CJ_CHAR.test(ch))) out += this.ws;
+      this.ws = "";
+      out += ch;
+      this.prev = ch;
+    }
+    return out;
+  }
+}
+
+// translationConfig.targetLanguageCode for the free-text target language
+// field; null when it can't be mapped.
+export function liveTranslateTarget(targetLang: string): string | null {
+  const code = mtLangCode(targetLang);
+  if (code === "zh-Hans") return "zh-CN";
+  if (code === "zh-Hant") return "zh-TW";
+  if (code) return code;
+  const t = targetLang.trim();
+  return /^[a-z]{2,3}(-[a-z0-9]{2,8})*$/iu.test(t) ? t : null;
+}
+
+// A sentence end (a run of 。！？!? or a final-looking period, with closing
+// quotes) in streamed translation text.
+const SENTENCE_END = /(?:[。！？!?]+|\.(?=\s|$))[」』"'”’）)]*/gu;
+
 type WsOut = Record<string, unknown>;
 type Metrics = { firstChunkAt: number | null };
 type PartialHandle = { done: boolean; ac: AbortController };
@@ -201,6 +339,21 @@ export interface PipelineOpts {
   qwenChunkSec: number;
   // quickasr --device: cpu, or a GPU from --list-devices (picked in Settings).
   qwenDevice: string;
+  // Keys, model names and endpoints for this session; the current ones if absent.
+  config?: RuntimeConfig;
+}
+
+// What a translation service said about a failed request: its own message
+// when the SDK error carries one (Anthropic: error.error.message, OpenAI:
+// error.message), the exception text otherwise.
+function serviceErrorText(e: unknown): string {
+  const body = (e as { error?: { message?: unknown; error?: { message?: unknown } } } | null)?.error;
+  const said = body?.error?.message ?? body?.message;
+  const status = (e as { status?: unknown } | null)?.status;
+  const text = typeof said === "string" && said
+    ? (typeof status === "number" ? `${status} ${said}` : said)
+    : e instanceof Error ? e.message : String(e);
+  return text.slice(0, 300);
 }
 
 export class Pipeline {
@@ -211,6 +364,9 @@ export class Pipeline {
   private readonly scene: string;
   private readonly glossary: string;
   private readonly asrBackend: string;
+  private readonly cfg: RuntimeConfig;
+  private readonly backendCfg: TranslateBackend | null;
+  private translateErrorSent = false;
   private readonly translateBackend: string;
   private readonly qwenChunkSec: number;
   private readonly qwenDevice: string;
@@ -222,6 +378,8 @@ export class Pipeline {
   private readonly sentenceQueue = new AsyncQueue<[number, string, number] | null>();
   private history: Array<[string, string]> = [];
   private sentenceBuffer = "";
+  // Provisional text after the buffer in the last local ASR update.
+  private liveTail = "";
   // Last live line sent for onTranscriptUpdate, to skip no-op and empty-new-line sends.
   private liveSid = -1;
   private liveText = "";
@@ -243,7 +401,13 @@ export class Pipeline {
   private chunksFedToAsr = 0;
   private globalRev = 0;
   private lastPartialTime = 0;
-  private lastPartialBufLen = 0;
+  // The line the last partial translated; the line as last seen and since when.
+  private lastPartialText = "";
+  private partialSeenText = "";
+  private partialSeenAt = 0;
+  // Local ASR: the line changes once per audio chunk, tail included.
+  private chunkedUpdates = false;
+  private partialDraft: PartialDraft | null = null;
   private inFlightPartial: PartialHandle | null = null;
   private pairedPrevSid: number | null = null;
   private pairedPrevSrc = "";
@@ -253,6 +417,14 @@ export class Pipeline {
   private readonly mtTarget: string | null = null;
   private readonly mtEngines = new Map<string, MtEngine>();
   private readonly mtWarned = new Set<string>();
+  private mtMemo: { text: string; out: string } | null = null;
+  // gemini-live translation, routed to sids as it streams in (see
+  // onLiveTranslation): per-sid text and rev, the oldest sid still taking
+  // text, and finals waiting for their sid to close.
+  private readonly liveTr = new Map<number, { rev: number; text: string }>();
+  private liveTrSid = 0;
+  private readonly liveTrWaiters = new Map<number, (text: string) => void>();
+  private readonly liveTrClosed = new Map<number, string>();
 
   constructor(opts: PipelineOpts) {
     this.clientWs = opts.clientWs;
@@ -265,6 +437,8 @@ export class Pipeline {
     this.translateBackend = opts.translateBackend;
     this.qwenChunkSec = opts.qwenChunkSec;
     this.qwenDevice = opts.qwenDevice;
+    this.cfg = opts.config ?? resolveConfig();
+    this.backendCfg = this.cfg.translate.find((b) => b.id === this.translateBackend) ?? null;
     if (this.translateBackend === "local") {
       const src = this.sourceLang.trim().toLowerCase();
       this.mtSource = src && src !== "auto" ? mtLangCode(this.sourceLang) : null;
@@ -275,6 +449,15 @@ export class Pipeline {
   // ----- audio ingest, wired to the client websocket in server.ts -----
 
   onAudio(chunk: Buffer): void {
+    if (TRACE_FILE) {
+      try {
+        // The session's audio as received (16 kHz mono s16le), to replay it.
+        if (!this.traced) this.trace({ type: "_audio", file: `${TRACE_FILE}.${this.traceId}.pcm` });
+        appendFileSync(`${TRACE_FILE}.${this.traceId}.pcm`, chunk);
+      } catch {
+        /* see trace() */
+      }
+    }
     this.audioQueue.put(chunk);
   }
 
@@ -309,7 +492,24 @@ export class Pipeline {
   // backpressures the pipeline instead of growing ws's internal send queue
   // without bound, and async send errors resolve into the catch below rather
   // than escaping as socket 'error' events.
+  private readonly traceId = Date.now().toString(36);
+  private readonly traceStart = Date.now();
+  private traced = false;
+  private trace(obj: object): void {
+    if (!TRACE_FILE) return;
+    try {
+      if (!this.traced) {
+        this.traced = true;
+        this.trace({ type: "_start", wall: this.traceStart, asr: this.asrBackend, tr: this.translateBackend });
+      }
+      appendFileSync(TRACE_FILE, `${JSON.stringify({ s: this.traceId, t: Date.now() - this.traceStart, ...obj })}\n`);
+    } catch {
+      /* a debugging aid: never in the way of captions */
+    }
+  }
+
   private async safeSendJson(obj: WsOut): Promise<void> {
+    if (obj.type !== "audio_stats") this.trace(obj);
     try {
       if (this.clientWs.readyState === WebSocket.OPEN) {
         await wsSendAsync(this.clientWs, JSON.stringify(obj));
@@ -328,7 +528,7 @@ export class Pipeline {
 
   private async asrWorker(): Promise<void> {
     try {
-      if (this.asrBackend === "qwen-small" || this.asrBackend === "qwen-large") {
+      if (qwenModel(this.asrBackend)) {
         await this.qwenAsrWorker();
       } else if (this.asrBackend === "voxtral") {
         await this.voxtralAsrWorker();
@@ -337,19 +537,29 @@ export class Pipeline {
       } else if (this.asrBackend === "qwen-cloud") {
         await this.dashscopeAsrWorker();
       } else {
-        // Gemini transcribe-live: sessions cap at ~10 min; reopen on go_away,
-        // a final, turn_complete, or error until the client hangs up.
+        // Gemini Live: sessions are time-capped; reopen on go_away, a final,
+        // turn_complete, or error until the client hangs up. Back off when
+        // opening fails (quota), and tell the client once it keeps failing.
+        let failures = 0;
         while (!this.stopRequested) {
+          const startedAt = monotonic();
           try {
-            await this.runOneAsrSession();
+            if (this.asrBackend === "gemini-translate") await this.runOneLiveTranslateSession();
+            else await this.runOneAsrSession();
+            failures = 0;
           } catch (e) {
+            // A session that ran a while before failing isn't a failure to open.
+            failures = monotonic() - startedAt > 30 ? 1 : failures + 1;
             log.exception("ASR session crashed; will reopen", e);
-            await sleep(0.5);
+            if (failures === 3) await this.safeSendJson({ type: "error", message: e instanceof Error ? e.message : String(e) });
+            await sleep(Math.min(8, 0.5 * 2 ** (failures - 1)));
           }
         }
       }
     } finally {
       await this.finalizePendingSentence();
+      // Sentences still waiting for gemini-live text get what they have.
+      while (this.liveTrSid < this.nextSid) await this.closeLiveTr(this.liveTrSid);
       this.sentenceQueue.put(null);
       log.info(`ASR worker exiting (chunks=${this.statsChunks} bytes=${this.statsBytes})`);
     }
@@ -374,8 +584,17 @@ export class Pipeline {
       await this.safeSendJson({
         type: "error",
         message: model?.envDir
-          ? `Qwen model dir not found (${model.envName}=${JSON.stringify(modelDir)}).`
-          : `Qwen model for ${this.asrBackend} is not downloaded — download it in Settings → Backends.`,
+          ? `Model dir not found (${model.envName}=${JSON.stringify(modelDir)}).`
+          : `The model for ${this.asrBackend} is not downloaded — download it in Settings → Backends.`,
+      });
+      return;
+    }
+    // quickasr would exit on a language the model lacks, with the reason only in its log.
+    const lang = (this.sourceLang || "").trim().toLowerCase();
+    if (model.languages && lang && lang !== "auto" && !model.languages.includes(lang)) {
+      await this.safeSendJson({
+        type: "error",
+        message: `${model.label} does not transcribe ${this.sourceLang}. Pick Auto or another speech model.`,
       });
       return;
     }
@@ -489,6 +708,10 @@ export class Pipeline {
 
     const prebuffer: Buffer[] = [];
     let prevGated = true;
+    // Gate state: the source's level and the chunks left to send after speech.
+    const levelDecay = 0.5 ** (0.04 / AUDIO_GATE_LEVEL_HALF_SEC);
+    let level = 0;
+    let hang = 0;
     const meter = new AudioMeter();
     const ac = new AbortController();
 
@@ -505,7 +728,14 @@ export class Pipeline {
           this.statsChunks += 1;
           this.statsBytes += chunk.length;
           const peak = chunkPeak(chunk);
-          const gated = peak < AUDIO_GATE_PEAK;
+          level = Math.max(level * levelDecay, peak);
+          const threshold = Math.max(AUDIO_GATE_MIN_PEAK, Math.min(AUDIO_GATE_PEAK, AUDIO_GATE_LEVEL_SHARE * level));
+          let gated = peak < threshold;
+          if (!gated) hang = AUDIO_GATE_HANG_CHUNKS;
+          else if (hang > 0) {
+            hang -= 1;
+            gated = false;
+          }
           prebuffer.push(chunk); // unsent chunks only — replayed at next onset
           if (prebuffer.length > AUDIO_PREBUFFER_CHUNKS) prebuffer.shift();
           if (!gated) this.chunksFedToAsr += 1;
@@ -636,12 +866,14 @@ export class Pipeline {
   // ----- OpenAI Realtime ASR backend (gpt-realtime-whisper) -----
 
   private async openaiRealtimeAsrWorker(): Promise<void> {
-    if (!OPENAI_API_KEY) {
+    const apiKey = this.cfg.providers.openai.key;
+    const model = this.cfg.models.openaiRealtime;
+    if (!apiKey) {
       await this.safeSendJson({ type: "error", message: "OPENAI_API_KEY env var not set." });
       return;
     }
     const url = "wss://api.openai.com/v1/realtime?intent=transcription";
-    const headers = { Authorization: `Bearer ${OPENAI_API_KEY}` };
+    const headers = { Authorization: `Bearer ${apiKey}` };
 
     while (!this.stopRequested) {
       let wsErr: unknown = null;
@@ -659,7 +891,7 @@ export class Pipeline {
         });
 
         const src = (this.sourceLang || "").trim().toLowerCase();
-        const transcriptionCfg: Record<string, unknown> = { model: OPENAI_REALTIME_MODEL };
+        const transcriptionCfg: Record<string, unknown> = { model };
         if (src && src !== "auto") transcriptionCfg.language = SOURCE_LANG_ISO[src] ?? src;
         // gpt-realtime-whisper streams deltas continuously (no turn_detection);
         // our own punctuation/length cutting handles segmentation.
@@ -669,7 +901,7 @@ export class Pipeline {
             session: { type: "transcription", audio: { input: { format: { type: "audio/pcm", rate: 24000 }, transcription: transcriptionCfg } } },
           }),
         );
-        log.info(`openai-realtime: connected, model=${OPENAI_REALTIME_MODEL} lang=${transcriptionCfg.language ?? "auto"}`);
+        log.info(`openai-realtime: connected, model=${model} lang=${transcriptionCfg.language ?? "auto"}`);
         await this.safeSendJson({ type: "asr_session", state: "open" });
         if (this.asrStartedAt === 0) this.asrStartedAt = monotonic();
 
@@ -751,12 +983,14 @@ export class Pipeline {
   // ----- DashScope Qwen3-ASR-Flash-Realtime backend (cloud Qwen ASR) -----
 
   private async dashscopeAsrWorker(): Promise<void> {
-    if (!DASHSCOPE_API_KEY) {
+    const { key: apiKey, base_url: baseUrl } = this.cfg.providers.dashscope;
+    const model = this.cfg.models.dashscopeRealtime;
+    if (!apiKey) {
       await this.safeSendJson({ type: "error", message: "DASHSCOPE_API_KEY env var not set." });
       return;
     }
-    const url = `${DASHSCOPE_BASE_URL}?model=${DASHSCOPE_REALTIME_MODEL}`;
-    const headers = { Authorization: `Bearer ${DASHSCOPE_API_KEY}`, "OpenAI-Beta": "realtime=v1" };
+    const url = `${baseUrl}?model=${model}`;
+    const headers = { Authorization: `Bearer ${apiKey}`, "OpenAI-Beta": "realtime=v1" };
 
     while (!this.stopRequested) {
       let wsErr: unknown = null;
@@ -781,7 +1015,7 @@ export class Pipeline {
         if (src && src !== "auto") sessionCfg.input_audio_transcription = { language: SOURCE_LANG_ISO[src] ?? src };
         ws.send(JSON.stringify({ type: "session.update", session: sessionCfg }));
         const lang = (sessionCfg.input_audio_transcription as { language?: string } | undefined)?.language ?? "auto";
-        log.info(`dashscope: connected, model=${DASHSCOPE_REALTIME_MODEL} lang=${lang}`);
+        log.info(`dashscope: connected, model=${model} lang=${lang}`);
         await this.safeSendJson({ type: "asr_session", state: "open" });
         if (this.asrStartedAt === 0) this.asrStartedAt = monotonic();
 
@@ -948,23 +1182,16 @@ export class Pipeline {
     if (src && src !== "auto") transcriptionCfg.languageCodes = [SOURCE_LANG_ISO[src] ?? src];
     const vocab = this.buildGeminiVocabulary();
     if (vocab.length) transcriptionCfg.customVocabulary = vocab;
-    const session: Session = await this.gemini.live.connect({
-      model: ASR_MODEL,
-      callbacks: {
-        onopen: () => {},
-        onmessage: (m: LiveServerMessage) => msgQueue.put(m),
-        onerror: (e) => {
-          log.exception("gemini live: error", e);
-          msgQueue.put(null);
-        },
-        onclose: () => msgQueue.put(null),
-      },
-      config: {
+    const { session, close, closeError } = await connectLive(
+      this.gemini,
+      this.cfg.models.geminiAsr,
+      {
         responseModalities: [Modality.TEXT],
         inputAudioTranscription: transcriptionCfg,
         realtimeInputConfig: { automaticActivityDetection: { disabled: true } },
       },
-    });
+      (m) => msgQueue.put(m),
+    );
     log.info(`ASR session opened (transcribe-live, langs=${JSON.stringify(transcriptionCfg.languageCodes ?? "auto")} vocab=${vocab.length})`);
     await this.safeSendJson({ type: "asr_session", state: "open" });
     session.sendRealtimeInput({ activityStart: {} });
@@ -1003,13 +1230,14 @@ export class Pipeline {
     let interimConsumed = 0;
     let lastInterim = "";
     let lastInterimAt = 0;
+    const joiner = new CjSpaceJoiner();
 
     // Forward the held-back tail (idle hypothesis / session ending).
     const flushTail = async (): Promise<void> => {
       if (interimConsumed < lastInterim.length) {
         const delta = lastInterim.slice(interimConsumed);
         interimConsumed = lastInterim.length;
-        await this.onTranscriptText(delta);
+        await this.onTranscriptText(joiner.push(delta));
       }
     };
 
@@ -1053,13 +1281,16 @@ export class Pipeline {
         }
         const interim = sc.interimInputTranscription?.text;
         if (interim) {
+          // The idle clock restarts only on new text: an unchanged hypothesis
+          // is resent every ~0.5 s through silence, which kept the held-back
+          // tail from ever flushing until the next speech.
+          if (interim !== lastInterim) lastInterimAt = monotonic();
           lastInterim = interim;
-          lastInterimAt = monotonic();
           const target = interim.length - GEMINI_INTERIM_HOLDBACK_CHARS;
           if (target > interimConsumed) {
             const delta = interim.slice(interimConsumed, target);
             interimConsumed = target;
-            await this.onTranscriptText(delta);
+            await this.onTranscriptText(joiner.push(delta));
           }
         }
         if (sc.turnComplete) {
@@ -1080,14 +1311,240 @@ export class Pipeline {
       raceErr = e;
     }
     ac.abort();
-    try {
-      session.close();
-    } catch {
-      /* ignore */
-    }
+    close();
     msgQueue.put(null);
     await Promise.allSettled([feedP, recvP]);
     if (raceErr) throw raceErr;
+    const closeErr = closeError();
+    if (closeErr) throw closeErr;
+  }
+
+  // ----- Gemini Live Translate backend (gemini-4-live-translate) -----
+
+  // One session yields the source transcript (inputTranscription) and its
+  // translation (outputTranscription), both appended in ~1 s pieces, the
+  // translation ~0.2 s behind. The source language is detected by the model
+  // (no field for it), and the spoken translation is billed but discarded.
+  // A session alone ran 30 min uncut (2026-12). On go_away the next session
+  // opens alongside, audio moves to it at a quiet chunk, and the old one has
+  // LIVE_TR_DRAIN_SEC to deliver the text for the audio it already has, so
+  // the captions don't stop. (With ~6 Live sessions on the project the
+  // server cuts sessions with "1011 You exceeded your current quota" and
+  // refuses new ones for 10-40 s; nothing here avoids that.)
+  private async runOneLiveTranslateSession(): Promise<void> {
+    if (!this.gemini) throw new Error("gemini client not configured");
+    const gemini = this.gemini;
+    const target = liveTranslateTarget(this.targetLang);
+    if (!target) throw new Error(`no language code for ${JSON.stringify(this.targetLang)}`);
+    const useTranslation = this.translateBackend === "gemini-live";
+    type Conn = { id: number; session: Session; close: () => void; closeError: () => Error | null; openedAt: number };
+    // Messages of every open session, tagged; null ends the run.
+    const events = new AsyncQueue<{ id: number; m: LiveServerMessage | null } | null>();
+    let ids = 0;
+    const open = async (): Promise<Conn> => {
+      const id = ++ids;
+      const conn = await connectLive(
+        gemini,
+        this.cfg.models.geminiLiveTranslate,
+        {
+          responseModalities: [Modality.AUDIO],
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          translationConfig: { targetLanguageCode: target },
+        },
+        (m) => events.put({ id, m }),
+      );
+      log.info(`ASR session opened (live-translate, target=${target}, translation ${useTranslation ? "used" : "discarded"})`);
+      await this.safeSendJson({ type: "asr_session", state: "open" });
+      return { id, ...conn, openedAt: monotonic() };
+    };
+    let cur = await open();
+    let next: Conn | null = null;
+    let opening = false;
+    let rotateAt = Infinity;
+    const draining = new Set<Conn>();
+
+    const ac = new AbortController();
+    const meter = new AudioMeter();
+    const feed = async (): Promise<void> => {
+      if (this.asrStartedAt === 0) this.asrStartedAt = monotonic();
+      for (;;) {
+        let chunk: Buffer | null;
+        try {
+          chunk = await this.audioQueue.get(ac.signal);
+        } catch {
+          return;
+        }
+        if (chunk === null) return;
+        this.statsChunks += 1;
+        this.statsBytes += chunk.length;
+        this.chunksFedToAsr += 1;
+        const peak = chunkPeak(chunk);
+        const stats = meter.add(peak);
+        if (stats) await this.safeSendJson({ type: "audio_stats", peak: stats.peak, chunks_per_sec: stats.chunksPerSec });
+        if (this.isStatsSample()) this.perfLogCloud("gemini");
+        const now = monotonic();
+        if (!next && !opening && now >= rotateAt) {
+          opening = true;
+          open().then(
+            (c) => {
+              opening = false;
+              if (ac.signal.aborted) c.close();
+              else next = c;
+            },
+            (e) => {
+              opening = false;
+              rotateAt = monotonic() + 15;
+              log.warning(`live-translate: opening the next session failed: ${e instanceof Error ? e.message : String(e)}`);
+            },
+          );
+        }
+        if (next && (peak < LIVE_TR_QUIET_PEAK || now >= rotateAt + LIVE_TR_ROTATE_FORCE_SEC)) {
+          const old = cur;
+          cur = next;
+          next = null;
+          rotateAt = Infinity;
+          log.info(`live-translate: moved to the next session after ${(now - old.openedAt).toFixed(0)} s (peak ${peak})`);
+          draining.add(old);
+          setTimeout(() => {
+            draining.delete(old);
+            old.close();
+          }, LIVE_TR_DRAIN_SEC * 1000);
+        }
+        cur.session.sendRealtimeInput({ audio: { data: chunk.toString("base64"), mimeType: "audio/pcm;rate=16000" } });
+      }
+    };
+
+    const srcJoiner = new CjSpaceJoiner();
+    const trJoiner = new CjSpaceJoiner();
+    const recv = async (): Promise<void> => {
+      let pending = events.get();
+      for (;;) {
+        const winner = await Promise.race([pending, sleep(0.5).then(() => RECV_TICK)]);
+        if (winner === RECV_TICK) {
+          if (useTranslation) await this.sweepLiveTr();
+          continue;
+        }
+        pending = events.get();
+        const ev = winner as { id: number; m: LiveServerMessage | null } | null;
+        if (ev === null) return;
+        const { id, m } = ev;
+        if (m === null) {
+          // The current session closing ends the run (the worker reopens);
+          // a drained one closing is expected, a spare one is just dropped.
+          if (id === cur.id) return;
+          if (next?.id === id) next = null;
+          continue;
+        }
+        if (m.goAway) {
+          log.info(`go_away time_left=${m.goAway.timeLeft}; moving to a new session`);
+          await this.safeSendJson({ type: "asr_session", state: "go_away" });
+          if (id === cur.id) rotateAt = monotonic();
+          continue;
+        }
+        const sc = m.serverContent;
+        if (!sc) continue;
+        const src = sc.inputTranscription?.text;
+        if (src) await this.onTranscriptText(srcJoiner.push(src));
+        const tr = sc.outputTranscription?.text;
+        if (tr && useTranslation) await this.onLiveTranslation(trJoiner.push(tr));
+      }
+    };
+
+    const feedP = feed();
+    const recvP = recv();
+    let raceErr: unknown = null;
+    try {
+      await Promise.race([feedP, recvP]);
+    } catch (e) {
+      raceErr = e;
+    }
+    ac.abort();
+    for (const c of [cur, next, ...draining]) c?.close();
+    events.put(null);
+    await Promise.allSettled([feedP, recvP]);
+    if (raceErr) throw raceErr;
+    const closeErr = cur.closeError();
+    if (closeErr) throw closeErr;
+  }
+
+  // Route streamed translation to sentences by time. The model emits source
+  // and translation in ~1 s frames; a source sentence end is followed by the
+  // translation's sentence end in the same frame (69%, 0.1-0.4 s later) or
+  // the next (24%). So text goes to the oldest open sentence (liveTrSid), and
+  // once that sentence's source has been cut, the first sentence end in the
+  // translation closes it; LIVE_TR_WINDOW_SEC after the cut it closes
+  // anyway. Each close is tied to its own cut, so a miss stays local.
+  // Replaying recorded sessions, 10% of sentences scored as shifted by one
+  // (Han characters shared with a neighbour's translation over their own);
+  // counting sentence ends to match the source's scored 22%, as it drifted
+  // until a pause.
+  private async onLiveTranslation(text: string): Promise<void> {
+    await this.sweepLiveTr();
+    let rest = text;
+    while (rest) {
+      const sid = this.liveTrSid;
+      const ends = sid < this.nextSid ? [...rest.matchAll(SENTENCE_END)] : [];
+      if (!ends.length) {
+        await this.appendLiveTr(sid, rest);
+        break;
+      }
+      const end = ends[0].index + ends[0][0].length;
+      await this.appendLiveTr(sid, rest.slice(0, end));
+      await this.closeLiveTr(sid);
+      rest = rest.slice(end);
+      await this.sweepLiveTr();
+    }
+  }
+
+  private async appendLiveTr(sid: number, text: string): Promise<void> {
+    let e = this.liveTr.get(sid);
+    if (!e) {
+      text = text.replace(/^\s+/u, "");
+      if (!text) return;
+      e = { rev: this.nextRev(), text: "" };
+      this.liveTr.set(sid, e);
+      await this.safeSendJson({ type: "translation_revision", sid, rev: e.rev });
+    }
+    if (!text) return;
+    e.text += text;
+    await this.safeSendJson({ type: "translation", sid, rev: e.rev, text });
+  }
+
+  private async closeLiveTr(sid: number): Promise<void> {
+    let e = this.liveTr.get(sid);
+    if (!e) {
+      e = { rev: this.nextRev(), text: "" };
+      await this.safeSendJson({ type: "translation_revision", sid, rev: e.rev });
+    }
+    this.liveTr.delete(sid);
+    this.liveTrSid = sid + 1;
+    await this.safeSendJson({ type: "translation_done", sid, rev: e.rev, final: true, ok: true });
+    const text = e.text.trim();
+    const waiter = this.liveTrWaiters.get(sid);
+    if (waiter) {
+      this.liveTrWaiters.delete(sid);
+      waiter(text);
+    } else {
+      this.liveTrClosed.set(sid, text);
+    }
+  }
+
+  // Close cut sentences whose window is over (see onLiveTranslation).
+  private async sweepLiveTr(): Promise<void> {
+    const now = monotonic();
+    while (this.liveTrSid < this.nextSid && now - (this.dispatchedAt.get(this.liveTrSid) ?? 0) > LIVE_TR_WINDOW_SEC) {
+      await this.closeLiveTr(this.liveTrSid);
+    }
+  }
+
+  private waitLiveTr(sid: number): Promise<string> {
+    const done = this.liveTrClosed.get(sid);
+    if (done !== undefined) {
+      this.liveTrClosed.delete(sid);
+      return Promise.resolve(done);
+    }
+    return new Promise((resolve) => this.liveTrWaiters.set(sid, resolve));
   }
 
   // ----- transcript accumulation + sentence boundary detection -----
@@ -1117,15 +1574,24 @@ export class Pipeline {
     await this.safeSendJson({ type: "transcript", sid: this.nextSid, text });
     if (this.currentSegFirstChunk === 0) this.currentSegFirstChunk = now;
     this.sentenceBuffer += text;
-    // qwen-asr emits each token as " text" with a leading space. Without this
-    // strip the length fallback's rfind(" ",0,MAX) matches index 0, dispatches
-    // nothing, and the buffer grows forever (the 445-char infinite loop).
+    // qwen-asr emits each token as " text" with a leading space, which is
+    // not part of the sentence (a length cut at that space once dispatched
+    // nothing and left the buffer growing: the 445-char infinite loop).
     if (this.sentenceBuffer.length > 0 && /^\s/u.test(this.sentenceBuffer)) {
       this.sentenceBuffer = this.sentenceBuffer.replace(/^\s+/u, "");
     }
     this.lastChunkTime = now;
     // No boundary yet: live partial translation (anthropic/openai backends).
-    if (!(await this.cutSentence(false))) await this.maybeTriggerPartial();
+    const sid = this.nextSid;
+    if (!(await this.cutSentence(true))) {
+      await this.maybeTriggerPartial();
+      return;
+    }
+    // The chunk that held the boundary went to the old line; cutSentence
+    // trimmed that line to the sentence, and what followed the boundary
+    // starts the new one.
+    const rest = this.sentenceBuffer.replace(/^\s+/u, "");
+    if (this.nextSid !== sid && rest) await this.safeSendJson({ type: "transcript_replace", sid: this.nextSid, text: rest });
   }
 
   // Committed text plus a provisional tail (qwen --stream-json). Sentence
@@ -1135,23 +1601,29 @@ export class Pipeline {
   private async onTranscriptUpdate(commit: string, tail: string): Promise<void> {
     const now = monotonic();
     if ((commit || tail) && this.currentSegFirstChunk === 0) this.currentSegFirstChunk = now;
+    this.liveTail = tail;
     if (commit) {
-      this.sentenceBuffer += commit;
-      // Same leading-space strip as onTranscriptChunk (see the note there).
-      if (/^\s/u.test(this.sentenceBuffer)) this.sentenceBuffer = this.sentenceBuffer.replace(/^\s+/u, "");
+      // The buffer starts a sentence: no leading space (see onTranscriptChunk)
+      // and no mark left over from the sentence an idle flush closed.
+      this.sentenceBuffer = stripSentenceStart(this.sentenceBuffer + commit);
       this.lastChunkTime = now;
       await this.cutSentence(true);
     }
-    const live = (this.sentenceBuffer + tail).replace(/^\s+/u, "");
+    const live = stripSentenceStart(this.sentenceBuffer + tail);
     const sid = this.nextSid;
+    this.trace({ type: "_asr", sid, committed: this.sentenceBuffer.length, commit, tail });
     if (sid === this.liveSid ? live !== this.liveText : live !== "") {
       await this.safeSendJson({ type: "transcript_replace", sid, text: live });
       this.liveSid = sid;
       this.liveText = live;
+      // The idle flush counts from the last change of the line, the tail's
+      // too: a tail that grows is speech going on, however late its commit.
+      if (this.sentenceBuffer) this.lastChunkTime = now;
     }
-    // After a cut the rest of the buffer is a new sentence; translate it
-    // now rather than at the next update, which is a chunk away.
-    if (commit) await this.maybeTriggerPartial();
+    // Translate the line as shown, provisional tail included: committed text
+    // trails the tail by a chunk or more, and the next update is a chunk away.
+    this.chunkedUpdates = true;
+    await this.maybeTriggerPartial();
   }
 
   // Dispatch a sentence from sentenceBuffer if a boundary is present. Returns
@@ -1163,40 +1635,19 @@ export class Pipeline {
       if (syncClient) await this.safeSendJson({ type: "transcript_replace", sid: this.nextSid, text: sentence });
       await this.dispatchSentence(sentence);
     };
-    // 1) hard-punctuation cut — preferred boundary.
-    let idx = findLastPunct(this.sentenceBuffer, false);
-    if (idx >= 0) {
-      const sentence = this.sentenceBuffer.slice(0, idx + 1).trim();
-      if (sentence) {
-        this.sentenceBuffer = this.sentenceBuffer.slice(idx + 1);
-        await dispatch(sentence);
-        return true;
-      }
-    }
-    // 2) soft-punctuation cut once the buffer is long enough.
-    if (this.sentenceBuffer.length >= SOFT_CUT_THRESHOLD) {
-      idx = findLastPunct(this.sentenceBuffer, true);
-      if (idx >= 0) {
-        const sentence = this.sentenceBuffer.slice(0, idx + 1).trim();
-        if (sentence) {
-          this.sentenceBuffer = this.sentenceBuffer.slice(idx + 1);
-          await dispatch(sentence);
-          return true;
-        }
-      }
-    }
-    // 3) length fallback — hard cap buffer growth.
-    if (this.sentenceBuffer.length >= SENTENCE_MAX_CHARS) {
-      let cut = this.sentenceBuffer.lastIndexOf(" ", SENTENCE_MAX_CHARS - 1);
-      // cut <= 0 (not just < 0): a lone space at position 0 would slice [:0]
-      // and dispatch nothing, stalling. Cut at the cap instead.
-      if (cut <= 0) cut = SENTENCE_MAX_CHARS;
-      const sentence = this.sentenceBuffer.slice(0, cut).trim();
-      this.sentenceBuffer = this.sentenceBuffer.slice(cut);
-      if (sentence) await dispatch(sentence);
-      return true;
-    }
-    return false;
+    // gemini-live translation closes a sentence at a sentence end in the
+    // translation, so a source cut anywhere else leaves the split to the
+    // time window: no clause cut, and a longer length cap.
+    const liveTr = this.translateBackend === "gemini-live";
+    const cut = nextSentence(
+      this.sentenceBuffer,
+      liveTr ? 0 : SOFT_CUT_THRESHOLD,
+      liveTr ? LIVE_TR_SENTENCE_MAX_CHARS : SENTENCE_MAX_CHARS,
+    );
+    if (!cut) return false;
+    this.sentenceBuffer = cut.rest;
+    if (cut.sentence) await dispatch(cut.sentence);
+    return true;
   }
 
   private nextRev(): number {
@@ -1205,23 +1656,31 @@ export class Pipeline {
   }
 
   private async maybeTriggerPartial(): Promise<void> {
-    const backendCfg = getTranslateBackend(this.translateBackend);
+    const backendCfg = this.backendCfg;
     const sdk = backendCfg?.sdk;
     if (sdk !== "anthropic" && sdk !== "openai" && sdk !== "bergamot") return;
-    const textNow = this.sentenceBuffer.trim();
-    if (!textNow) return;
+    // The open line as the viewer sees it.
+    const textNow = (this.liveTail ? stripSentenceStart(this.sentenceBuffer + this.liveTail) : this.sentenceBuffer).trim();
     const now = monotonic();
+    if (textNow !== this.partialSeenText) {
+      this.partialSeenText = textNow;
+      this.partialSeenAt = now;
+    }
+    const last = this.lastPartialText;
+    if (!textNow || textNow === last) return;
     // Hard floor bounds API call rate; below ~400ms is imperceptible anyway.
     if (now - this.lastPartialTime < PARTIAL_HARD_FLOOR_SEC) return;
     // vsync gate: drop the trigger if the previous partial is still in flight;
-    // the next ASR event after completion picks it up.
+    // its completion and the idle loop's tick pick the line up again.
     if (this.inFlightPartial && !this.inFlightPartial.done) return;
-    // UTF-8 bytes (not code points) — ASCII 1B, CJK 3B; keeps a consistent
-    // "fire on ~a phrase of new content" semantics across languages.
-    const bufBytes = Buffer.byteLength(this.sentenceBuffer, "utf8");
-    if (bufBytes - this.lastPartialBufLen < PARTIAL_MIN_NEW_BYTES) return;
+    // At once for a chunk's update, for a rewrite of translated text, and for
+    // a phrase of new text (UTF-8 bytes, not code points: ASCII 1, CJK 3);
+    // a smaller change waits until the line stands still.
+    const grown = Buffer.byteLength(textNow, "utf8") - Buffer.byteLength(last, "utf8");
+    const eager = this.chunkedUpdates || !textNow.startsWith(last) || grown >= PARTIAL_MIN_NEW_BYTES;
+    if (!eager && now - this.partialSeenAt < PARTIAL_SETTLE_SEC) return;
     this.lastPartialTime = now;
-    this.lastPartialBufLen = bufBytes;
+    this.lastPartialText = textNow;
     const sid = this.nextSid;
     const rev = this.nextRev();
     const snapshot = textNow;
@@ -1232,16 +1691,22 @@ export class Pipeline {
     void this.runPartial(sid, rev, snapshot, historySnapshot, ac.signal).finally(() => {
       handle.done = true;
       // A trigger dropped while this was in flight would otherwise wait for
-      // the next ASR update, which with local qwen is a whole chunk away.
+      // the next ASR update or the idle loop's tick.
       if (!this.stopRequested && !ac.signal.aborted && this.inFlightPartial === handle && this.nextSid === sid) {
         void this.maybeTriggerPartial();
       }
     });
   }
 
+  // The open line's last finished draft, for the next one to continue.
+  private draftOf(sid: number): PartialDraft | null {
+    return this.partialDraft?.sid === sid ? this.partialDraft : null;
+  }
+
   private async runPartial(sid: number, rev: number, text: string, history: Array<[string, string]>, signal: AbortSignal): Promise<void> {
     try {
-      await this.translateStreaming(sid, rev, text, history, true, false, signal);
+      const out = await this.translateStreaming(sid, rev, text, history, true, false, signal);
+      if (out) this.partialDraft = { sid, src: text, out };
     } catch (e) {
       if (signal.aborted || e instanceof AbortError) return;
       log.exception(`partial translation failed sid=${sid} rev=${rev}`, e);
@@ -1250,14 +1715,35 @@ export class Pipeline {
 
   private async finalizePendingSentence(): Promise<void> {
     const rest = this.sentenceBuffer.trim();
+    // The local ASR holds a sentence's final mark back as provisional until
+    // speech goes on; the sentence closed here takes it along, as displayed.
+    // Provisional text after it is not part of the sentence: it moves to the
+    // next line, or the viewer reads it on this line and, once committed,
+    // again on the next.
+    const { end, rest: next } = rest ? splitTail(this.liveTail) : { end: "", rest: "" };
     this.sentenceBuffer = "";
+    this.liveTail = next;
     this.lastChunkTime = 0;
-    if (rest) await this.dispatchSentence(rest);
+    if (!rest) return;
+    const sentence = rest + end;
+    if (this.liveSid === this.nextSid && this.liveText !== sentence) {
+      await this.safeSendJson({ type: "transcript_replace", sid: this.nextSid, text: sentence });
+    }
+    await this.dispatchSentence(sentence);
+    const live = stripSentenceStart(next);
+    if (live) {
+      await this.safeSendJson({ type: "transcript_replace", sid: this.nextSid, text: live });
+      this.liveSid = this.nextSid;
+      this.liveText = live;
+      await this.maybeTriggerPartial();
+    }
   }
 
   private async idleFlushLoop(): Promise<void> {
     while (!this.stopRequested) {
       await sleep(0.5);
+      // A change too small to translate at once, and the speaker then paused.
+      await this.maybeTriggerPartial();
       if (this.lastChunkTime === 0) continue;
       if (!this.sentenceBuffer.trim()) continue;
       const idle = monotonic() - this.lastChunkTime;
@@ -1287,7 +1773,7 @@ export class Pipeline {
     if (this.inFlightPartial && !this.inFlightPartial.done) this.inFlightPartial.ac.abort();
     this.inFlightPartial = null;
     this.lastPartialTime = 0;
-    this.lastPartialBufLen = 0;
+    this.lastPartialText = "";
     const rev = this.nextRev();
     await this.safeSendJson({ type: "transcript_done", sid });
     await this.safeSendJson({ type: "translation_start", sid });
@@ -1361,6 +1847,8 @@ export class Pipeline {
   }
 
   private async translateFinal(sid: number, rev: number, sentence: string, concurrent: boolean): Promise<string> {
+    // The gemini-translate session streams it (onLiveTranslation).
+    if (this.translateBackend === "gemini-live") return await this.waitLiveTr(sid);
     // Passthrough: mirror the source as translation so the rest of the pipeline
     // (revision / translation / done events, promoteToPrev, history) is unchanged.
     if (this.translateBackend === "none") {
@@ -1374,7 +1862,7 @@ export class Pipeline {
     // Paired translation — anthropic-SDK backends only, after at least one
     // prior turn, and not while another final is running: the sentence just
     // before this one may not be translated yet, so the pair would be stale.
-    const backendCfg = getTranslateBackend(this.translateBackend);
+    const backendCfg = this.backendCfg;
     const usePaired =
       backendCfg?.sdk === "anthropic" && !concurrent && this.pairedPrevSid !== null && Boolean(this.pairedPrevDst);
 
@@ -1456,7 +1944,7 @@ export class Pipeline {
     let aborted = false;
     const tStart = monotonic();
     const metrics: Metrics = { firstChunkAt: null };
-    const backendCfg = getTranslateBackend(this.translateBackend);
+    const backendCfg = this.backendCfg;
     const sdk = backendCfg?.sdk ?? "gemini";
     try {
       if (sdk === "anthropic") full = await this.translateOneClaude(sid, rev, text, history, isPartial, metrics, signal);
@@ -1469,6 +1957,16 @@ export class Pipeline {
       } else {
         failed = true;
         log.exception(`translate sid=${sid} rev=${rev} failed`, e);
+        // Once a session, in the service's words: a model that doesn't take
+        // these requests fails every sentence the same way.
+        if (!this.translateErrorSent) {
+          this.translateErrorSent = true;
+          await this.safeSendJson({
+            type: "translate_error",
+            backend: this.backendCfg?.label ?? this.translateBackend,
+            message: serviceErrorText(e),
+          });
+        }
       }
     } finally {
       const tDone = monotonic();
@@ -1484,9 +1982,10 @@ export class Pipeline {
         await this.safeSendJson({ type: "translation", sid, rev, text: placeholder });
         full = placeholder;
       }
-      // ok=False signals the inner stream raised; the client uses it to avoid
+      // ok=False signals the inner stream raised or was cancelled (a draft cut
+      // short when its sentence closed); the client uses it to avoid
       // clobbering good visible dst with an empty/half pendingDst.
-      await this.safeSendJson({ type: "translation_done", sid, rev, final: isFinal, ok: !failed });
+      await this.safeSendJson({ type: "translation_done", sid, rev, final: isFinal, ok: !failed && !aborted });
     }
     if (aborted) throw new AbortError();
     return full;
@@ -1513,7 +2012,7 @@ export class Pipeline {
       attempts += 1;
       const full: string[] = [];
       try {
-        const stream = await this.gemini.models.generateContentStream({ model: TRANSLATE_MODEL, contents: prompt, config });
+        const stream = await this.gemini.models.generateContentStream({ model: this.backendCfg?.model ?? this.cfg.models.geminiTranslate, contents: prompt, config });
         for await (const chunk of stream) {
           const chunkText = chunk.text;
           if (chunkText) {
@@ -1545,14 +2044,20 @@ export class Pipeline {
     const route = from ? mtRoute(from, to) : null;
     let out = text;
     if (route && route.length > 0 && route.every(mtModelReady)) {
-      const engine = this.mtEngine(route);
-      try {
-        out = polishOutput(await engine.translate(text), to);
-      } catch (e) {
-        // A dead engine stays dead; the next sentence starts a new one.
-        this.mtEngines.delete(engine.key);
-        releaseEngine(engine);
-        throw e;
+      // A line that closes as its last draft read keeps that translation.
+      if (this.mtMemo?.text === text) {
+        out = this.mtMemo.out;
+      } else {
+        const engine = this.mtEngine(route);
+        try {
+          out = polishOutput(await engine.translate(text), to);
+        } catch (e) {
+          // A dead engine stays dead; the next sentence starts a new one.
+          this.mtEngines.delete(engine.key);
+          releaseEngine(engine);
+          throw e;
+        }
+        this.mtMemo = { text, out };
       }
     } else if (route?.length !== 0) {
       const what = `${from ?? "unknown"}-${to}`;
@@ -1586,12 +2091,12 @@ export class Pipeline {
     metrics: Metrics,
     signal?: AbortSignal,
   ): Promise<string> {
-    const backendCfg = getTranslateBackend(this.translateBackend);
+    const backendCfg = this.backendCfg;
     if (!backendCfg || backendCfg.sdk !== "anthropic") return ""; // validator should prevent this
     const model = backendCfg.model as string;
     if (this.claude === null) {
       const apiKeyEnv = backendCfg.api_key_env;
-      const apiKey = apiKeyEnv ? process.env[apiKeyEnv] : undefined;
+      const apiKey = backendCfg.api_key;
       if (apiKeyEnv && !apiKey) {
         await this.safeSendJson({ type: "error", message: `${apiKeyEnv} env var not set.` });
         return "";
@@ -1600,7 +2105,7 @@ export class Pipeline {
     }
 
     const sys = buildTranslationSystemInstruction(this.targetLang, this.sourceLang, this.scene, this.glossary);
-    const messages = this.buildClaudeMessages(history, text, isPartial);
+    const messages = this.buildClaudeMessages(history, text, isPartial, this.draftOf(sid));
 
     let attempts = 0;
     const maxAttempts = 2;
@@ -1614,7 +2119,7 @@ export class Pipeline {
           max_tokens: 512,
           system: sys,
           messages,
-          thinking: anthropicThinkingOff(model),
+          ...anthropicLeastThinking(model),
           cache_control: { type: "ephemeral" },
         };
         const stream = this.claude.messages.stream(params, signal ? { signal } : undefined);
@@ -1651,12 +2156,12 @@ export class Pipeline {
     metrics: Metrics,
     signal?: AbortSignal,
   ): Promise<string> {
-    const backendCfg = getTranslateBackend(this.translateBackend);
+    const backendCfg = this.backendCfg;
     if (!backendCfg || backendCfg.sdk !== "openai") return "";
     const model = backendCfg.model as string;
     if (this.openaiClient === null) {
       const apiKeyEnv = backendCfg.api_key_env;
-      const apiKey = apiKeyEnv ? process.env[apiKeyEnv] : undefined;
+      const apiKey = backendCfg.api_key;
       if (apiKeyEnv && !apiKey) {
         await this.safeSendJson({ type: "error", message: `${apiKeyEnv} env var not set.` });
         return "";
@@ -1670,7 +2175,7 @@ export class Pipeline {
       messages.push({ role: "user", content: `Translate: ${s}` });
       messages.push({ role: "assistant", content: d });
     }
-    messages.push({ role: "user", content: partialOrPlainUser(text, isPartial) });
+    messages.push(...closingTurns(text, isPartial, this.draftOf(sid)));
 
     let attempts = 0;
     const maxAttempts = 2;
@@ -1715,7 +2220,7 @@ export class Pipeline {
     metrics: Metrics,
   ): Promise<{ curr: string; prevRevised: string | null }> {
     if (this.claude === null) return { curr: "", prevRevised: null };
-    const backendCfg = getTranslateBackend(this.translateBackend);
+    const backendCfg = this.backendCfg;
     if (!backendCfg || backendCfg.sdk !== "anthropic") return { curr: "", prevRevised: null };
     const model = backendCfg.model as string;
 
@@ -1739,7 +2244,7 @@ export class Pipeline {
           max_tokens: 512,
           system: sys,
           messages,
-          thinking: anthropicThinkingOff(model),
+          ...anthropicLeastThinking(model),
           cache_control: { type: "ephemeral" },
         };
         const stream = this.claude.messages.stream(params);
@@ -1790,13 +2295,13 @@ export class Pipeline {
     return { curr, prevRevised };
   }
 
-  private buildClaudeMessages(history: Array<[string, string]>, text: string, isPartial: boolean): Anthropic.MessageParam[] {
+  private buildClaudeMessages(history: Array<[string, string]>, text: string, isPartial: boolean, draft: PartialDraft | null): Anthropic.MessageParam[] {
     const messages: Anthropic.MessageParam[] = [];
     for (const [s, d] of history) {
       messages.push({ role: "user", content: `Translate: ${s}` });
       messages.push({ role: "assistant", content: d });
     }
-    messages.push({ role: "user", content: partialOrPlainUser(text, isPartial) });
+    messages.push(...closingTurns(text, isPartial, draft));
     return messages;
   }
 

@@ -3,10 +3,10 @@
 // (the page offers them when it finds window.livesub, preload.cjs).
 
 import {
-  app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, screen, session, shell, utilityProcess,
+  app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, safeStorage, screen, session, shell, utilityProcess,
 } from "electron";
 import { randomBytes } from "node:crypto";
-import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,10 +17,12 @@ const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 // Chromium's profile and the desktop .env go in a folder of their own, not in
 // the "livesub" data dir: the server keeps its models there, shared with the
 // CLI (and on macOS "LiveSub" and "livesub" are the same folder).
-app.setPath("userData", join(app.getPath("appData"), "livesub-desktop"));
+// LIVESUB_DESKTOP_DIR: another folder, to try the app as a new user would see it.
+app.setPath("userData", process.env.LIVESUB_DESKTOP_DIR || join(app.getPath("appData"), "livesub-desktop"));
 const CONFIG_DIR = app.getPath("userData");
 const ENV_FILE = join(CONFIG_DIR, ".env");
 const STATE_FILE = join(CONFIG_DIR, "desktop.json");
+const SETTINGS_FILE = join(CONFIG_DIR, "settings.json");
 const LOG_FILE = join(CONFIG_DIR, "server.log");
 
 // Loopback audio on Linux (PulseAudio or pipewire-pulse).
@@ -87,6 +89,128 @@ async function pickPort() {
   return port;
 }
 
+// ---------- settings ----------
+
+// What the Services tab saves: per service its API key (encrypted with the
+// OS keychain, base64 in `key`), address and model choices, plus the download
+// mirrors. Only this process reads and writes the file; the server gets the
+// decrypted settings as a message and keeps them in memory.
+let settings = { version: 1, providers: {}, mirrors: {} };
+
+function loadSettings() {
+  if (!existsSync(SETTINGS_FILE)) return;
+  try {
+    const d = JSON.parse(readFileSync(SETTINGS_FILE, "utf8"));
+    settings = { version: 1, providers: { ...d.providers }, mirrors: { ...d.mirrors } };
+  } catch (e) {
+    // Keep the unreadable file for a look and start over.
+    console.error(`settings.json: ${e.message}`);
+    try {
+      renameSync(SETTINGS_FILE, `${SETTINGS_FILE}.bad`);
+    } catch {
+      // best effort
+    }
+  }
+}
+
+function saveSettings() {
+  mkdirSync(CONFIG_DIR, { recursive: true });
+  const tmp = `${SETTINGS_FILE}.tmp`;
+  writeFileSync(tmp, JSON.stringify(settings, null, 2), { mode: 0o600 });
+  renameSync(tmp, SETTINGS_FILE);
+}
+
+// Linux without a keyring falls back to a fixed password: not protection.
+function canEncrypt() {
+  if (!safeStorage.isEncryptionAvailable()) return false;
+  return process.platform !== "linux" || safeStorage.getSelectedStorageBackend() !== "basic_text";
+}
+
+function settingsForServer() {
+  const providers = {};
+  for (const [id, p] of Object.entries(settings.providers)) {
+    const { key, ...rest } = p;
+    providers[id] = rest;
+    if (!key) continue;
+    try {
+      providers[id].api_key = safeStorage.decryptString(Buffer.from(key, "base64"));
+    } catch (e) {
+      // Another keychain (a copied file, a new login): the key is gone.
+      console.error(`settings.json: can't decrypt the key of ${id}: ${e.message}`);
+    }
+  }
+  return { providers, mirrors: settings.mirrors };
+}
+
+let settingsSeq = 0;
+const settingsWaiters = new Map();
+
+// Resolves once the server runs on the settings.
+function pushSettings(child = server) {
+  if (!child) return Promise.resolve();
+  const seq = ++settingsSeq;
+  return new Promise((resolve) => {
+    settingsWaiters.set(seq, resolve);
+    child.postMessage({ type: "settings", seq, settings: settingsForServer() });
+    setTimeout(() => settingsWaiters.delete(seq) && resolve(), 5000);
+  });
+}
+
+const PROVIDER_ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
+const text = (v) => (typeof v === "string" ? v.trim() : "");
+
+// One service's changes from the Services tab. In `patch`, null clears a
+// field; models maps a name to true / false, or null for the default.
+async function saveProvider(id, patch) {
+  if (!PROVIDER_ID.test(String(id)) || typeof patch !== "object" || patch === null) return { ok: false, error: "bad request" };
+  if (patch.remove) {
+    delete settings.providers[id];
+  } else {
+    const p = { ...settings.providers[id] };
+    if (patch.api_key === null) delete p.key;
+    else if (text(patch.api_key)) {
+      if (!canEncrypt()) return { ok: false, error: "no-keychain" };
+      p.key = safeStorage.encryptString(text(patch.api_key)).toString("base64");
+      delete p.enabled;
+    }
+    // On is the default: only off is kept.
+    if (patch.enabled === false) p.enabled = false;
+    else if (patch.enabled === true) delete p.enabled;
+    if (text(patch.base_url) && !/^(https?|wss?):\/\/\S+$/.test(text(patch.base_url))) return { ok: false, error: "bad-address" };
+    for (const f of ["base_url", "label"]) {
+      if (patch[f] === null || patch[f] === "") delete p[f];
+      else if (text(patch[f])) p[f] = text(patch[f]);
+    }
+    if (patch.api === "openai" || patch.api === "anthropic") p.api = patch.api;
+    if (typeof patch.models === "object" && patch.models !== null) {
+      const models = { ...p.models };
+      for (const [name, on] of Object.entries(patch.models)) {
+        if (!text(name)) continue;
+        if (typeof on === "boolean") models[text(name)] = on;
+        else delete models[text(name)];
+      }
+      if (Object.keys(models).length) p.models = models;
+      else delete p.models;
+    }
+    if (Object.keys(p).length) settings.providers[id] = p;
+    else delete settings.providers[id];
+  }
+  saveSettings();
+  await pushSettings();
+  return { ok: true };
+}
+
+async function saveMirrors(patch) {
+  for (const f of ["hf", "mt"]) {
+    if (!(f in (patch ?? {}))) continue;
+    if (/^https?:\/\//.test(text(patch[f]))) settings.mirrors[f] = text(patch[f]);
+    else delete settings.mirrors[f];
+  }
+  saveSettings();
+  await pushSettings();
+  return { ok: true };
+}
+
 // ---------- server ----------
 
 let server = null;
@@ -122,10 +246,15 @@ async function startServer() {
   }
   return new Promise((resolve, reject) => {
     child.on("message", (m) => {
+      if (m?.type === "settings-applied") {
+        settingsWaiters.get(m.seq)?.();
+        settingsWaiters.delete(m.seq);
+      }
       if (m?.type === "listening") {
         const url = `http://127.0.0.1:${m.port}/`;
-        session.defaultSession.cookies
-          .set({ url, name: "livesub_session", value: SESSION_TOKEN, httpOnly: true, sameSite: "strict" })
+        // The page asks for the backends as it loads: settings first.
+        pushSettings(child)
+          .then(() => session.defaultSession.cookies.set({ url, name: "livesub_session", value: SESSION_TOKEN, httpOnly: true, sameSite: "strict" }))
           .then(() => resolve(url), reject);
       }
     });
@@ -264,6 +393,7 @@ function overlayOptions() {
     transparent: true,
     backgroundColor: "#00000000",
     hasShadow: false,
+    ...(process.platform === "darwin" ? { type: "panel" } : {}),
     alwaysOnTop: true,
     fullscreenable: false,
     maximizable: false,
@@ -275,7 +405,9 @@ function setupOverlay(win) {
   overlay = win;
   // Above full-screen video too.
   win.setAlwaysOnTop(true, "screen-saver");
-  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  // Without skipTransformProcessType, macOS drops the app's Dock icon for good;
+  // a panel (overlayOptions) shows over full-screen apps without that.
+  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
   rememberBounds(win, "overlayBounds");
   win.on("closed", () => {
     if (overlay !== win) return;
@@ -302,6 +434,10 @@ ipcMain.on("open-config-dir", (e) => {
 ipcMain.on("restart-server", (e) => {
   if (e.sender === mainWindow?.webContents) restartServer();
 });
+// Only our own page, in the main window, changes settings.
+const fromOwnPage = (e) => e.sender === mainWindow?.webContents && isOwnPage(e.senderFrame?.url ?? "");
+ipcMain.handle("settings:provider", (e, id, patch) => (fromOwnPage(e) ? saveProvider(id, patch) : { ok: false, error: "refused" }));
+ipcMain.handle("settings:mirrors", (e, patch) => (fromOwnPage(e) ? saveMirrors(patch) : { ok: false, error: "refused" }));
 
 function updateMenu() {
   const isMac = process.platform === "darwin";
@@ -384,6 +520,7 @@ if (!app.requestSingleInstanceLock()) {
     nativeTheme.themeSource = "dark";
     setupSession();
     updateMenu();
+    loadSettings();
     try {
       serverUrl = await startServer();
     } catch (e) {

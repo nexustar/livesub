@@ -32,9 +32,10 @@ Home Screen**. The server still has to be running.
 
 Without any API key, translation runs on your computer with Firefox's
 translation models (pick **Local translation** and download the models for your
-language pair). For better translations, create a `.env` file with a key,
-e.g. `DEEPSEEK_API_KEY=sk-...`, and start livesub from the folder that
-holds it (it reads `.env` from the current folder).
+language pair). For better translations, add an API key: in the desktop
+app under **Settings → Services**; with the command line, in a `.env`
+file, e.g. `DEEPSEEK_API_KEY=sk-...`, in the folder you start livesub
+from.
 
 ## Backends
 
@@ -43,9 +44,11 @@ Choose them in **Settings → Backends**.
 | Speech-to-text | Setup |
 |---|---|
 | Qwen3-ASR 0.6B / 1.7B (local) | download from the page (int8 copies, 1.2 / 2.8 GB); 1.7B is more accurate but needs a fast computer. Next to each model's latency slider, pick CPU or a GPU (Metal on Apple Silicon, Vulkan on Linux and Windows) |
+| Cohere Transcribe 2 Nano / 2B (local) | download from the page (0.9 / 4.3 GB); 14 languages (ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh), Nano is much more accurate than Qwen on Japanese conversation and lighter on the CPU; 2B wants a GPU |
 | Qwen Cloud | `DASHSCOPE_API_KEY` (best cloud option over music) |
 | OpenAI Realtime | `OPENAI_API_KEY` (best on clean speech) |
 | Gemini Live | `GEMINI_API_KEY` |
+| Gemini Live Translate | `GEMINI_API_KEY`; transcribes and translates in one go: pick **Gemini Live Translate (built in)** as the translation for the fastest bilingual captions (text about 1 s after speech, the translation 0.2 s later). Detects the spoken language itself, so the source language setting is ignored; now and then a translation lands on the sentence next to its own |
 | Voxtral 4B (local) | build [voxtral.c](https://github.com/antirez/voxtral.c), set `VOXTRAL_BIN` and `VOXTRAL_MODEL_DIR` |
 
 | Translation | Setup |
@@ -53,7 +56,8 @@ Choose them in **Settings → Backends**.
 | DeepSeek | `DEEPSEEK_API_KEY` (cheapest) |
 | Claude Haiku / Sonnet | `ANTHROPIC_API_KEY` (best quality) |
 | Gemini | `GEMINI_API_KEY` |
-| Ollama, LM Studio, OpenRouter, ... | an entry in `livesub.toml` |
+| Gemini Live Translate (built in) | with the Gemini Live Translate speech-to-text only; translates from the audio, no scene notes or glossary (names come out unevenly). A Chinese target is sometimes answered in Traditional characters |
+| Other models of these services; Ollama, LM Studio, OpenRouter, ... | desktop app: **Settings → Services**; command line: `livesub.toml` |
 | Local translation | none; download the models for your language pair from the page (50–70 MB per direction) |
 
 Local translation uses the models Firefox translates web pages with, on
@@ -71,13 +75,40 @@ search (`ANTHROPIC_API_KEY`) or DeepSeek's (`DEEPSEEK_API_KEY`).
 
 ## Configuration
 
-`.env` (API keys and overrides) and `livesub.toml` (extra translation
-backends) are read from the folder you start livesub in. See
-`.env.example` and `livesub.toml.example` in the package for every
-option. Models are downloaded to the platform data dir (e.g.
+The translation list shows a few recommended models of each service
+that has a key. In the desktop app, keys, more models, services of your
+own and download mirrors are set in **Settings → Services** (see below).
+
+With the command line, livesub reads two files from the folder you start
+it in, again at every **Start** (no restart needed):
+
+- `.env`: API keys, e.g. `ANTHROPIC_API_KEY=sk-ant-...`, and advanced
+  settings (see `.env.example`). Variables already in the environment
+  win over the file.
+- `livesub.toml`, optional: more models of a service, services of your
+  own (anything that speaks the OpenAI or Anthropic API) and download
+  mirrors:
+
+  ```toml
+  [providers.anthropic]
+  models = ["claude-opus-5-5"]      # besides the recommended ones
+
+  [providers.ollama]
+  label = "Ollama"
+  api = "openai"
+  base_url = "http://localhost:11434/v1"
+  models = ["qwen3:8b"]
+
+  [mirrors]
+  hf = "https://hf-mirror.com"
+  ```
+
+  See `livesub.toml.example` for every field. **Settings → Services**
+  shows what livesub found, and can test a key.
+
+Models are downloaded to the platform data dir (e.g.
 `~/Library/Application Support/livesub` on macOS) unless
-`LIVESUB_DATA_DIR` is set; set `HF_ENDPOINT` to use a Hugging Face
-mirror, and `MT_ENDPOINT` for a mirror of the translation models.
+`LIVESUB_DATA_DIR` is set.
 
 livesub listens on `127.0.0.1:1222`. To open the captions on another
 device, such as a phone, start it with `livesub --host 0.0.0.0` and visit
@@ -98,9 +129,18 @@ move it; **Click-through** (next to **Bring back**) lets clicks
 reach what's below.
 
 System audio works on macOS 14.2+ and Windows; on Linux, use Mic with a
-PulseAudio or PipeWire monitor. The app reads `.env` from its settings
-folder (**Settings → Open settings folder**; then **Restart server**
-beside it), and shares downloaded models with the command-line livesub.
+PulseAudio or PipeWire monitor. The app shares downloaded models with
+the command-line livesub.
+
+**Settings → Services** holds the API keys (paste, test, save; they take
+effect at the next **Start**), the list of each service's models to add
+to the translation list, services of your own (Ollama, LM Studio,
+OpenRouter, ...) and download mirrors. The switch beside a service turns
+it off without removing its key. Keys are stored encrypted with the
+system keychain (macOS Keychain, Windows DPAPI, the desktop keyring on
+Linux). A `.env` in the settings folder (**Open settings folder** on that
+tab) still works, for advanced settings and for keys; a key saved in the
+app wins.
 
 Download it from [Releases](https://github.com/nexustar/livesub/releases):
 macOS (Apple Silicon), Windows (x64) and Linux (x64 AppImage). The macOS

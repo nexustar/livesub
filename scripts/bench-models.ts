@@ -18,7 +18,7 @@ import {
   DEFAULT_TARGET_LANG,
   GEMINI_API_KEY,
   TRANSLATE_MODEL,
-  anthropicThinkingOff,
+  anthropicLeastThinking,
   getTranslateBackend,
   listHintsBackends,
 } from "../src/config.js";
@@ -54,7 +54,7 @@ function anthropicRunner(client: Anthropic, model: string): Runner {
       max_tokens: 512,
       system: SYS,
       messages: [{ role: "user", content: sentence }],
-      thinking: anthropicThinkingOff(model),
+      ...anthropicLeastThinking(model),
       cache_control: { type: "ephemeral" },
     });
     for await (const event of stream) {

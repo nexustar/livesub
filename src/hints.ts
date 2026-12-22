@@ -18,7 +18,7 @@ export interface HintsResult {
 }
 
 export function generateHints(backend: HintsBackend, description: string, sourceLang: string): Promise<HintsResult> {
-  const apiKey = process.env[backend.api_key_env] ?? "";
+  const apiKey = backend.api_key;
   return backend.sdk === "gemini"
     ? generateHintsGemini(apiKey, backend.model, description, sourceLang)
     : generateHintsAnthropic(apiKey, backend.base_url, backend.model, backend.effort, description, sourceLang);

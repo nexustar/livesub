@@ -115,10 +115,20 @@ if (process.env.DUMP) {
 
 // ---- Live sessions ----
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY, httpOptions: { apiVersion: "v1beta" } });
-const isNativeAudio = MODEL.includes("native-audio");
+const isTranslate = MODEL.includes("live-translate");
+const isNativeAudio = !isTranslate && !MODEL.includes("transcribe");
 const vadOff = process.env.VAD === "off";
 
 function buildConfig(resumptionHandle) {
+  if (isTranslate) {
+    // TARGET=zh -> translationConfig.targetLanguageCode (default en).
+    return {
+      responseModalities: [Modality.AUDIO],
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+      translationConfig: { targetLanguageCode: process.env.TARGET ?? "en" },
+    };
+  }
   if (isNativeAudio) {
     // Mirror pipeline.ts: dialog model kept silent via system prompt; the
     // transcript comes from inputTranscription. Reopen per turnComplete.
@@ -178,10 +188,12 @@ function summarize(m) {
 }
 
 const transcript = [];
+const translation = [];
 const pace = Number(process.env.PACE ?? "1");
 const CHUNK = 16000; // 0.5 s of 16 kHz mono 16-bit
 let feedOff = 0; // persists across session reopens
 let resumptionHandle = null;
+const t0 = Date.now();
 
 // Run one session: feed from feedOff, collect transcripts, return why it
 // ended: "turn" (reopen), "closed" (reopen if audio remains), "done"/"error".
@@ -201,13 +213,14 @@ async function runOneSession() {
     callbacks: {
       onopen: () => {},
       onmessage: (m) => {
-        console.log("[msg]", summarize(m));
+        console.log(`[msg ${((Date.now() - t0) / 1000).toFixed(2)}s]`, summarize(m));
         if (m.sessionResumptionUpdate?.resumable && m.sessionResumptionUpdate.newHandle) {
           resumptionHandle = m.sessionResumptionUpdate.newHandle;
         }
         if (m.goAway) finish("turn");
         const sc = m.serverContent;
         if (sc?.inputTranscription?.text) transcript.push(sc.inputTranscription.text);
+        if (isTranslate && sc?.outputTranscription?.text) translation.push(sc.outputTranscription.text);
         if (sc?.modelTurn) for (const p of sc.modelTurn.parts ?? []) if (p.text) transcript.push(p.text);
         // Dialog models stop transcribing input after turnComplete -> reopen
         // (the pipeline.ts landmine). The transcribe model just streams on.
@@ -270,4 +283,5 @@ for (let i = 0; i < MAX_SESSIONS; i++) {
 
 console.log("\n===== TRANSCRIPT =====");
 console.log(transcript.join(""));
+if (translation.length) console.log("\n===== TRANSLATION =====\n" + translation.join(""));
 process.exit(0);

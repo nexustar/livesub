@@ -37,9 +37,11 @@ livesub（它从当前目录读取 `.env`）。
 | 语音识别 | 配置 |
 |---|---|
 | Qwen3-ASR 0.6B / 1.7B（本地） | 在页面中下载（int8 版本，1.2 / 2.8 GB）；1.7B 更准确，但需要性能较好的电脑。每个模型的延迟滑块旁边可以选择 CPU 或 GPU（Apple Silicon 上是 Metal，Linux 和 Windows 上是 Vulkan） |
+| Cohere Transcribe 2 Nano / 2B（本地） | 在页面中下载（0.9 / 4.3 GB）；支持 14 种语言（ar、de、el、en、es、fr、it、ja、ko、nl、pl、pt、vi、zh），Nano 在日语对话上比 Qwen 准确得多，CPU 占用也更低；2B 需要 GPU |
 | Qwen 云端 | `DASHSCOPE_API_KEY`（有背景音乐时最好的云端选项） |
 | OpenAI Realtime | `OPENAI_API_KEY`（干净人声效果最好） |
 | Gemini Live | `GEMINI_API_KEY` |
+| Gemini Live Translate | `GEMINI_API_KEY`；识别和翻译一起完成：翻译选 **Gemini Live Translate（内置）** 时双语字幕最快（说完约 1 秒出原文，译文再晚 0.2 秒）。自动识别说话的语言，所以“源语言”设置不起作用；偶尔译文会落到相邻的一句上 |
 | Voxtral 4B（本地） | 编译 [voxtral.c](https://github.com/antirez/voxtral.c)，设置 `VOXTRAL_BIN` 和 `VOXTRAL_MODEL_DIR` |
 
 | 翻译 | 配置 |
@@ -47,6 +49,7 @@ livesub（它从当前目录读取 `.env`）。
 | DeepSeek | `DEEPSEEK_API_KEY`（最便宜） |
 | Claude Haiku / Sonnet | `ANTHROPIC_API_KEY`（质量最好） |
 | Gemini | `GEMINI_API_KEY` |
+| Gemini Live Translate（内置） | 仅配合 Gemini Live Translate 语音识别使用；直接从音频翻译，不使用场景说明和术语表（人名等专有名词译法不稳定）。目标语言是中文时偶尔会输出繁体 |
 | Ollama、LM Studio、OpenRouter 等 | 在 `livesub.toml` 中添加一项 |
 | 本地翻译 | 无需配置；在页面中下载所用语言对的模型（每个方向 50–70 MB） |
 

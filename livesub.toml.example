@@ -1,45 +1,51 @@
-# Optional config: define custom translation backends in addition to the
-# built-ins (Claude Haiku/Sonnet, DeepSeek Flash, Gemini, none).
+# Optional, for the command line (the desktop app has Settings → Services
+# for all of this). Copy to `livesub.toml` in the folder you start livesub
+# from; it is read again at every Start.
 #
-# Copy this to `livesub.toml` (same directory as .env) and edit. The file
-# is optional — without it, only built-ins show up. Restart the server
-# after editing.
+# The translation list shows a few recommended models of each built-in
+# service that has a key (anthropic, deepseek, gemini, openai, dashscope).
+# Here you add other models, services of your own, and download mirrors.
 #
-# Schema for each [[translate]] entry:
-#   id           required  unique identifier (used in WS config + localStorage)
-#   label        required  display name in the dropdown
-#   sdk          required  "anthropic" or "openai" — picks the client library
-#   model        required  model id passed to the SDK
-#   api_key_env  optional  env var to read for the API key. Omit for keyless
-#                          backends (ollama, lm-studio without auth).
-#   base_url     optional  override the SDK's default endpoint. Required for
-#                          local OpenAI-compat servers and routing services.
-#
-# Tip: keep secrets in .env; this file only references env var names.
+# [providers.<id>] fields:
+#   models       names to add to the translation list: ["a", "b"], or a table
+#                { a = true, b = false } where false hides a recommended one
+#   api_key      the key itself, or
+#   api_key_env  the environment / .env variable that holds it. Built-in
+#                services read their usual variable (ANTHROPIC_API_KEY, ...)
+#                without either. Omit both for a service without keys.
+#   base_url     the API address; required for a service of your own
+#   api          "openai" or "anthropic": the API a service of your own speaks
+#   label        its name in the list
+#   enabled      false turns the service off (nothing of it is offered) while
+#                its key stays
+# A model is listed as "<Label> · <model>"; its id (WS config, saved choice)
+# is "<id>/<model>".
 
-# Local LLM via Ollama (offline-capable). Pull a model first:
-#   ollama pull qwen2.5:14b
-[[translate]]
-id = "local-qwen"
-label = "Local Qwen 14B (Ollama)"
-sdk = "openai"
-model = "qwen2.5:14b"
+# Another model of a built-in service (key from ANTHROPIC_API_KEY):
+[providers.anthropic]
+models = ["claude-opus-5-5"]
+
+# A local LLM through Ollama (`ollama pull qwen3:8b` first), no key:
+[providers.ollama]
+label = "Ollama"
+api = "openai"
 base_url = "http://localhost:11434/v1"
-# api_key_env intentionally omitted — Ollama doesn't require auth
+models = ["qwen3:8b"]
 
-# OpenAI direct (uses OPENAI_API_KEY from .env)
-[[translate]]
-id = "gpt-5-mini"
-label = "GPT-5 Mini"
-sdk = "openai"
-model = "gpt-5-mini"
-api_key_env = "OPENAI_API_KEY"
-
-# Routing service example (OpenRouter speaks OpenAI protocol)
-# [[translate]]
-# id = "openrouter-sonnet"
-# label = "Sonnet via OpenRouter"
-# sdk = "openai"
-# model = "anthropic/claude-sonnet-4-6"
+# A routing service:
+# [providers.openrouter]
+# label = "OpenRouter"
+# api = "openai"
 # base_url = "https://openrouter.ai/api/v1"
 # api_key_env = "OPENROUTER_API_KEY"
+# models = ["anthropic/claude-sonnet-5-5"]
+
+# Download from mirrors: hf for speech models (Hugging Face), mt for the
+# local translation models (Firefox's CDN).
+# [mirrors]
+# hf = "https://hf-mirror.com"
+# mt = "https://firefox-settings-attachments.cdn.mozilla.net"
+
+# The older form still works: one [[translate]] entry per model, with
+# id, label, sdk ("anthropic" or "openai"), model, and optionally
+# api_key_env and base_url.

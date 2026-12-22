@@ -66,7 +66,7 @@ const LS_GLOSSARY = "livesub.glossary";
 const LS_DEBUG = "livesub.debugMode";
 const LS_FONT_LARGE = "livesub.fontLarge";
 const LS_SETTINGS_TAB = "livesub.settingsTab";
-// Per local model, suffixed with its id (qwen-small / qwen-large).
+// Per local model, suffixed with its id (qwen-small, cohere-large, ...).
 const LS_QWEN_CHUNK = "livesub.qwenChunkSec.";
 const LS_QWEN_DEVICE = "livesub.qwenDevice.";
 
@@ -158,6 +158,7 @@ function populateBackendSelect(sel, items, savedValue) {
     opt.dataset.ready = it.ready === false ? "0" : "1";
     opt.dataset.context = it.context ? "1" : "0";
     opt.dataset.glossary = it.glossary ? "1" : "0";
+    opt.dataset.translates = it.translates ? "1" : "0";
     sel.appendChild(opt);
   }
   if (savedValue && [...sel.options].some(o => o.value === savedValue)) {
@@ -184,6 +185,7 @@ async function loadBackends() {
   let savedTr = localStorage.getItem(LS_TR);
   if (savedTr === "claude") savedTr = "claude-haiku";
   populateBackendSelect(translateBackendSel, data.translate || [], savedTr);
+  syncBuiltInTranslation(false);
   updateMtHint();
   applyContextUse();
   // Hide the topic/Research row entirely if no hints backend is configured.
@@ -611,6 +613,8 @@ inputSourceSel.addEventListener("change", () => {
 });
 asrBackendSel.addEventListener("change", () => {
   localStorage.setItem(LS_ASR, asrBackendSel.value);
+  syncBuiltInTranslation(true);
+  updateMtHint();
   updateAsrModelHint();
   applyContextUse();
   renderWelcome();
@@ -644,6 +648,24 @@ function fillDevices(select, devices, m) {
   select.value = devices.some((d) => d.name === want) ? want : "cpu";
   select.hidden = devices.length < 2;
   select.setAttribute("aria-label", t("{label}: device", { label: m.label }));
+}
+
+// The "gemini-live" translator is the translation a translating ASR
+// (Gemini Live Translate) makes itself: offered only with that ASR, and
+// picked when the user switches to it.
+function syncBuiltInTranslation(asrChanged) {
+  const opt = [...translateBackendSel.options].find((o) => o.value === "gemini-live");
+  if (!opt) return;
+  const on = asrBackendSel.selectedOptions[0]?.dataset.translates === "1";
+  opt.hidden = !on;
+  opt.disabled = !on;
+  const before = translateBackendSel.value;
+  if (on && asrChanged) translateBackendSel.value = "gemini-live";
+  if (!on && translateBackendSel.value === "gemini-live") {
+    const other = [...translateBackendSel.options].find((o) => !o.disabled);
+    if (other) translateBackendSel.value = other.value;
+  }
+  if (translateBackendSel.value !== before) localStorage.setItem(LS_TR, translateBackendSel.value);
 }
 
 translateBackendSel.addEventListener("change", () => {
@@ -1444,6 +1466,11 @@ function connect() {
         lastServerPeak = msg.peak || 0;
         updateBadges();
         break;
+      case "translate_error":
+        // Captions keep running; the reason stays in the status line.
+        setStatus("Translation failed ({backend}): {message}", { backend: msg.backend, message: msg.message });
+        console.error("translation failed:", msg.backend, msg.message);
+        break;
       case "error":
         lastError = msg.message;
         setStatus("error: {message}", { message: msg.message });
@@ -1678,6 +1705,347 @@ if (desktop) {
   });
 }
 
+// ----- Services tab: the cloud services, their keys and which of their -----
+// models the translate dropdown lists. The desktop app edits them (its main
+// process saves, keys encrypted); elsewhere the tab shows what the server's
+// files set.
+const providersListEl = document.getElementById("providers-list");
+let providersData = null;        // latest /api/providers
+const providerUi = new Map();    // id -> what's open, the last key check, the service's model list
+
+function providerState(id) {
+  if (!providerUi.has(id)) providerUi.set(id, { open: false, modelsOpen: false, advancedOpen: false, check: null, remote: null });
+  return providerUi.get(id);
+}
+
+async function loadProviders() {
+  try {
+    providersData = await (await fetch("api/providers")).json();
+  } catch (e) {
+    console.error("failed to fetch /api/providers", e);
+    return;
+  }
+  renderProviders();
+}
+
+// After a change: the tab, and the dropdowns it feeds.
+async function providersChanged() {
+  await loadProviders();
+  await loadBackends();
+  if (settingsLocked) lockSettings(true);
+}
+
+const SAVE_ERRORS = {
+  "no-keychain": "This computer has no keychain to protect the key. Put it in .env instead (Open settings folder).",
+  "bad-address": "The API address has to start with http:// or https://.",
+};
+async function saveProvider(id, patch) {
+  const res = await desktop.saveProvider(id, patch);
+  if (!res?.ok) alert(t(SAVE_ERRORS[res?.error] ?? "Couldn't save: {error}", { error: res?.error ?? "?" }));
+  return Boolean(res?.ok);
+}
+
+// Asks the service for its models with the key in use: the key's check, and
+// the list to pick from.
+async function checkProvider(id) {
+  const st = providerState(id);
+  st.check = { state: "busy" };
+  renderProviders();
+  try {
+    const d = await (await fetch(`api/providers/${id}/models`)).json();
+    if (d.ok) {
+      st.remote = d.models;
+      st.check = { state: "ok", n: d.models.length };
+    } else {
+      st.check = { state: "err", text: d.error };
+    }
+  } catch (e) {
+    st.check = { state: "err", text: e.message };
+  }
+  renderProviders();
+}
+
+function providerChip(p) {
+  if (!p.enabled) return h("span", { className: "provider-chip" }, t("Off in livesub.toml"));
+  if (!p.configured) return h("span", { className: "provider-chip" }, p.key_env ? t("No key") : t("No key needed"));
+  // Which file the key is in: the files are the only way to change it here.
+  return h("span", { className: "provider-chip on" }, p.key_source === "file" ? t("Key from livesub.toml") : t("Key from .env"));
+}
+
+// In the app, a switch in place of the status: on once the service has its
+// key (or needs none), and off takes its models off the lists without
+// removing the key. Without a key, switching on asks for one.
+function providerSwitch(p) {
+  if (!desktop) return providerChip(p);
+  const usable = p.configured || !p.key_env;
+  const box = h("input", { type: "checkbox", className: "switch", checked: usable && p.enabled, title: t("Use this service") });
+  box.setAttribute("role", "switch");
+  box.setAttribute("aria-label", t("Use this service"));
+  box.addEventListener("change", async () => {
+    if (!usable) {
+      box.checked = false;
+      const d = box.closest("details");
+      d.open = true;
+      d.querySelector('input[type="password"]')?.focus();
+      return;
+    }
+    if (!await saveProvider(p.id, { enabled: box.checked })) {
+      box.checked = !box.checked;
+      return;
+    }
+    await providersChanged();
+  });
+  return box;
+}
+
+// The key in use, all but its last characters hidden (the page never gets more).
+const maskedKey = (p) => `••••••••••••${p.key_hint}`;
+
+function providerKeyRow(p, st) {
+  const out = [];
+  if (!desktop) {
+    if (p.configured || !p.key_env) {
+      const test = h("button", { type: "button", className: "secondary" }, t("Test"));
+      test.addEventListener("click", () => checkProvider(p.id));
+      out.push(h("div", { className: "provider-actions" },
+        p.configured ? h("code", {}, `${p.key_env ? `${p.key_env}=` : ""}${maskedKey(p)}`) : "", test));
+    } else {
+      const line = `${p.key_env}=`;
+      const copy = h("button", { type: "button", className: "secondary" }, t("Copy"));
+      copy.addEventListener("click", () => navigator.clipboard?.writeText(line));
+      out.push(
+        h("p", { className: "hint" }, t("Add this line with your key to .env in the folder livesub runs from. It applies the next time captions start.")),
+        h("div", { className: "provider-actions" }, h("code", {}, line), copy, keyLink(p)),
+      );
+    }
+    return out;
+  }
+  // The key in use shows as the field's background text; in the field, what
+  // typing there does.
+  const idle = p.configured ? maskedKey(p) : t("Paste API key");
+  const input = h("input", { type: "password", autocomplete: "off", spellcheck: false, placeholder: idle });
+  if (p.configured) {
+    input.addEventListener("focus", () => { input.placeholder = t("Paste a new key to replace it"); });
+    input.addEventListener("blur", () => { input.placeholder = idle; });
+  }
+  const save = h("button", { type: "button", disabled: true }, t("Save"));
+  input.addEventListener("input", () => { save.disabled = !input.value.trim(); });
+  const submit = async () => {
+    if (!input.value.trim()) return;
+    save.disabled = true;
+    if (!await saveProvider(p.id, { api_key: input.value.trim() })) return;
+    await providersChanged();
+    checkProvider(p.id);
+  };
+  save.addEventListener("click", submit);
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+  const row = h("div", { className: "provider-actions" }, input, save);
+  if (p.configured || !p.builtin) {
+    const test = h("button", { type: "button", className: "secondary" }, t("Test"));
+    test.addEventListener("click", () => checkProvider(p.id));
+    row.append(test);
+  }
+  if (p.key_source === "settings") {
+    const remove = h("button", { type: "button", className: "secondary" }, t("Remove key"));
+    remove.addEventListener("click", async () => {
+      if (!await saveProvider(p.id, { api_key: null })) return;
+      st.check = null;
+      st.remote = null;
+      providersChanged();
+    });
+    row.append(remove);
+  }
+  out.push(row);
+  if (!p.configured && p.builtin) out.push(h("p", { className: "hint" }, keyLink(p)));
+  return out;
+}
+
+function keyLink(p) {
+  return p.key_url ? h("a", { href: p.key_url, target: "_blank", rel: "noopener" }, t("Get a key") + " ↗") : "";
+}
+
+function providerCheckLine(p, st) {
+  const c = st.check;
+  if (!c) return "";
+  if (c.state === "busy") return h("p", { className: "provider-check" }, t("Checking…"));
+  if (c.state === "err") return h("p", { className: "provider-check err" }, "✗ " + c.text);
+  const what = p.configured ? t("The key works") : t("Connected");
+  return h("p", { className: "provider-check ok" },
+    "✓ " + (p.translates ? t("{what} — {n} models", { what, n: c.n }) : what));
+}
+
+// The models the user can list in the translate dropdown: the service's own
+// list once fetched, and before that the default and chosen ones.
+function providerModels(p, st) {
+  const known = new Map(p.models.map((m) => [m.name, m]));
+  for (const name of st.remote ?? []) if (!known.has(name)) known.set(name, { name, label: "", default: false, on: false });
+  const rows = [...known.values()].sort((a, b) => (b.default - a.default) || (b.on - a.on));
+  const count = h("span", {}, "");
+  const showCount = () => {
+    count.textContent = t("Models in the translation list: {n}", { n: rows.filter((m) => m.on).length });
+  };
+  showCount();
+  const list = h("div", { className: "provider-model-list" });
+  for (const m of rows) {
+    const box = h("input", { type: "checkbox", checked: m.on, disabled: !desktop });
+    box.addEventListener("change", async () => {
+      m.on = box.checked;
+      showCount();
+      // Back at its default: no choice to keep.
+      const value = m.default ? (m.on ? null : false) : (m.on ? true : null);
+      if (!await saveProvider(p.id, { models: { [m.name]: value } })) return;
+      const known = p.models.find((k) => k.name === m.name);
+      if (known) known.on = m.on;
+      else p.models.push(m);
+      await loadBackends();
+      if (settingsLocked) lockSettings(true);
+    });
+    const row = h("label", { className: "provider-model" }, box,
+      h("span", { className: "provider-model-name" }, m.label ? `${t(m.label)}  ` : "", h("code", {}, m.name)),
+      m.default ? h("span", { className: "tag" }, t("Recommended")) : "");
+    row.dataset.name = m.name.toLowerCase();
+    list.append(row);
+  }
+  const body = [];
+  if (rows.length > 10) {
+    const filter = h("input", { type: "search", placeholder: t("Filter models"), className: "provider-filter" });
+    filter.addEventListener("input", () => {
+      const q = filter.value.trim().toLowerCase();
+      for (const row of list.children) row.hidden = Boolean(q) && !row.dataset.name.includes(q);
+    });
+    body.push(filter);
+  }
+  body.push(list);
+  if (p.builtin && !p.configured) body.push(h("p", { className: "hint" }, t("Set a key to see all of its models.")));
+  else if (st.remote === null && st.check?.state !== "busy") {
+    const load = h("button", { type: "button", className: "link" }, t("Show all models of this service"));
+    load.addEventListener("click", () => checkProvider(p.id));
+    body.push(h("p", { className: "hint" }, load));
+  }
+  if (desktop) {
+    const name = h("input", { type: "text", placeholder: t("Model name"), spellcheck: false });
+    const add = h("button", { type: "button", className: "secondary" }, t("Add"));
+    const submit = async () => {
+      const v = name.value.trim();
+      if (!v || !await saveProvider(p.id, { models: { [v]: true } })) return;
+      providersChanged();
+    };
+    add.addEventListener("click", submit);
+    name.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+    body.push(h("div", { className: "provider-actions" }, name, add));
+  } else {
+    body.push(h("p", { className: "hint" }, t("To change this list, set models under [providers.{id}] in livesub.toml.", { id: p.id })));
+  }
+  const d = h("details", { className: "provider-sub", open: st.modelsOpen }, h("summary", {}, count), ...body);
+  d.addEventListener("toggle", () => {
+    st.modelsOpen = d.open;
+    // The full list, the first time it's looked at.
+    if (d.open && st.remote === null && !st.check && (p.configured || !p.builtin)) checkProvider(p.id);
+  });
+  return d;
+}
+
+function providerAdvanced(p, st) {
+  if (!desktop) return "";
+  const body = [];
+  if (p.api !== "gemini") {
+    const url = h("input", { type: "url", value: p.base_url === p.base_url_default ? "" : p.base_url,
+      placeholder: p.base_url_default || t("The service's own address"), spellcheck: false });
+    const save = h("button", { type: "button", className: "secondary" }, t("Save"));
+    save.addEventListener("click", async () => {
+      if (!p.builtin && !url.value.trim()) return;
+      if (await saveProvider(p.id, { base_url: url.value.trim() || null })) providersChanged();
+    });
+    body.push(h("label", {}, t("API address")), h("div", { className: "provider-actions" }, url, save));
+  }
+  if (!p.builtin) {
+    const remove = h("button", { type: "button", className: "secondary danger" }, t("Remove this service"));
+    remove.addEventListener("click", async () => {
+      if (!confirm(t("Remove {label}?", { label: p.label }))) return;
+      if (await saveProvider(p.id, { remove: true })) providersChanged();
+    });
+    body.push(h("div", { className: "provider-actions" }, remove));
+  }
+  if (!body.length) return "";
+  const d = h("details", { className: "provider-sub", open: st.advancedOpen }, h("summary", {}, t("Advanced")), ...body);
+  d.addEventListener("toggle", () => { st.advancedOpen = d.open; });
+  return d;
+}
+
+function renderProviders() {
+  if (!providersData) return;
+  document.getElementById("services-intro").textContent = desktop
+    ? t("API keys for cloud speech-to-text and translation. They are saved on this computer, encrypted with its keychain.")
+    : t("Cloud services are set in .env or livesub.toml in the folder livesub runs from; a change applies the next time captions start.");
+  const scroll = providersListEl.closest(".settings-tab").scrollTop;
+  providersListEl.replaceChildren(...providersData.providers.map((p) => {
+    const st = providerState(p.id);
+    const d = h("details", { className: "provider-item", open: st.open },
+      h("summary", {},
+        h("span", { className: "provider-name" }, p.builtin ? t(p.label) : p.label),
+        providerSwitch(p),
+        h("span", { className: "provider-uses" }, p.builtin ? t(p.uses) : p.base_url)),
+      h("div", { className: "provider-body" },
+        ...providerKeyRow(p, st),
+        providerCheckLine(p, st),
+        p.translates ? providerModels(p, st) : "",
+        providerAdvanced(p, st)));
+    d.addEventListener("toggle", () => { st.open = d.open; });
+    return d;
+  }));
+  providersListEl.closest(".settings-tab").scrollTop = scroll;
+  if (!desktop) return;
+  const m = providersData.mirrors;
+  for (const [id, key] of [["mirror-hf", "hf"], ["mirror-mt", "mt"]]) {
+    const input = document.getElementById(id);
+    input.placeholder = m[`${key}_default`];
+    if (document.activeElement !== input) input.value = m[key] === m[`${key}_default`] ? "" : m[key];
+  }
+}
+
+document.getElementById("more-models").addEventListener("click", () => showSettingsTab("services"));
+if (desktop) {
+  document.getElementById("provider-add-row").hidden = false;
+  document.getElementById("mirrors-section").hidden = false;
+  const form = document.getElementById("provider-add-form");
+  const addBtn = document.getElementById("provider-add");
+  const showForm = (on) => {
+    form.hidden = !on;
+    addBtn.hidden = on;
+    if (on) document.getElementById("provider-add-name").focus();
+    else form.reset();
+  };
+  addBtn.addEventListener("click", () => showForm(true));
+  document.getElementById("provider-add-cancel").addEventListener("click", () => showForm(false));
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const label = document.getElementById("provider-add-name").value.trim();
+    const taken = new Set((providersData?.providers ?? []).map((p) => p.id));
+    const base = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 30) || "service";
+    let id = base;
+    for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
+    const ok = await saveProvider(id, {
+      label,
+      api: document.getElementById("provider-add-api").value,
+      base_url: document.getElementById("provider-add-url").value.trim(),
+      api_key: document.getElementById("provider-add-key").value.trim() || undefined,
+    });
+    if (!ok) return;
+    showForm(false);
+    Object.assign(providerState(id), { open: true, modelsOpen: true });
+    await providersChanged();
+    checkProvider(id);
+  });
+  for (const [id, key] of [["mirror-hf", "hf"], ["mirror-mt", "mt"]]) {
+    const input = document.getElementById(id);
+    input.addEventListener("change", async () => {
+      const res = await desktop.saveMirrors({ [key]: input.value.trim() });
+      if (res?.ok) loadProviders();
+    });
+  }
+}
+loadProviders();
+
 if ("documentPictureInPicture" in window || desktop) {
   pipBtn.hidden = false;
   pipBtn.addEventListener("click", async () => {
@@ -1762,6 +2130,7 @@ function noBackendText() {
   if (localUnavailable?.kind === "config") {
     return t("QWEN_ASR_BIN in .env points to a missing file. Fix or remove it, then restart livesub.");
   }
+  if (desktop) return t("Local speech-to-text isn't supported on this computer yet. Add the key of a cloud service instead.");
   return t("Local speech-to-text isn't supported on this computer yet. Add a cloud API key " +
     "(e.g. DASHSCOPE_API_KEY) to .env and restart livesub.");
 }
@@ -1770,8 +2139,9 @@ function welcomeNoBackend() {
   return [
     h("h2", {}, t("Speech-to-text isn't available")),
     h("p", {}, noBackendText()),
-    desktop ? h("p", {}, ...tNodes("The desktop app reads .env from its settings folder: {open}, then Settings → Restart server.",
-      { open: configDirLink() })) : "",
+    desktop && localUnavailable?.kind === "config"
+      ? h("p", {}, ...tNodes("The desktop app reads .env from its settings folder: {open}, then Settings → Restart server.", { open: configDirLink() }))
+      : desktop ? h("p", {}, settingsLink(t("Open Settings → Services"), "services")) : "",
     localUnavailable?.reason ? h("p", { className: "muted" }, t("Details: {reason}.", { reason: localUnavailable.reason })) : "",
   ];
 }
@@ -1891,4 +2261,5 @@ function refreshLanguage() {
   welcomeKey = "";
   loadBackends();  // option labels; re-renders the welcome card
   loadModels();
+  renderProviders();
 }
