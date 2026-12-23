@@ -259,7 +259,7 @@ jobs:
           - **Linux** (x86-64): `chmod +x LiveSub-*.AppImage`, then run it.
 
           Local speech-to-text downloads its model in Settings → Backends on first use.
-          The command-line version is on npm: `npm install -g livesub` (prereleases: `livesub@next`).
+          The command-line version is on npm: `npm install -g livesub`.
           NOTES
           case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre= ;; esac
           gh release create "$GITHUB_REF_NAME" $pre --title "$GITHUB_REF_NAME" --notes-file notes.md \

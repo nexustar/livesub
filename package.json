@@ -1,6 +1,6 @@
 {
   "name": "livesub",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Real-time bilingual live caption server",
   "license": "MIT",
   "author": "nexustar",
@@ -62,6 +62,6 @@
     "typescript": "^5.6.0"
   },
   "optionalDependencies": {
-    "quickasr": "^0.7.0"
+    "quickasr": "^0.7.1"
   }
 }

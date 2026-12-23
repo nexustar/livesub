@@ -5,7 +5,7 @@
 // working directory, bundled assets (static/) against the package root — see
 // ROOT and PKG_DIR below.
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { accessSync, constants as fsConstants, existsSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -656,6 +656,31 @@ export function qwenDevices(): QwenDevice[] {
     // cpu only
   }
   return qwenDeviceList;
+}
+
+// macOS compiles a GPU's shaders when quickasr first starts it after an update
+// (or after the system dropped its cache). `--warmup` does that without loading
+// a model (~35 MB, under a second), here once at startup in the background, for
+// every GPU listed; a binary without --warmup just exits. Vulkan compiles each
+// pipeline on first use instead, which this would not reach: skipped.
+let qwenWarmup: Promise<void> | null = null;
+export function warmupQwenGpus(): Promise<void> {
+  if (process.platform !== "darwin") return Promise.resolve();
+  if (!qwenWarmup) {
+    qwenWarmup = (async () => {
+      for (const d of qwenDevices()) {
+        if (d.type === "cpu") continue;
+        const t0 = Date.now();
+        await new Promise<void>((resolve) => {
+          execFile(resolveBin(QWEN_BIN), ["--device", d.name, "--warmup"], { timeout: 60000 }, (err) => {
+            if (!err) log.info(`quickasr: ${d.name} ready in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+            resolve();
+          });
+        });
+      }
+    })();
+  }
+  return qwenWarmup;
 }
 
 // voxtral.c — local C inference of Mistral Voxtral Realtime 4B.

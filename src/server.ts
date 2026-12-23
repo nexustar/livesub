@@ -21,6 +21,7 @@ import {
   QWEN_CHUNK_SEC_MIN,
   STATIC_DIR,
   qwenDevices,
+  warmupQwenGpus,
   isLoopbackHost,
   MIRROR_DEFAULTS,
   applySettings,
@@ -538,6 +539,8 @@ httpServer.listen(PORT, HOST, () => {
   log.info(`livesub listening on http://${shown}:${port}`);
   // Tell the desktop app the port, so it can open the window.
   parentPort?.postMessage({ type: "listening", port });
+  // Compile the GPU shaders now, so a GPU Start does not wait for it.
+  void warmupQwenGpus();
   if (!isLoopbackHost(HOST)) {
     log.warning(`listening on ${HOST}: anyone who can reach port ${port} can use this server and its API keys`);
   }

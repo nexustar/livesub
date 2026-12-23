@@ -16,7 +16,7 @@ models, or none.
 Needs Node.js 22.15+ and Chrome or Edge (for capturing tab audio).
 
 ```bash
-npm install -g livesub@next
+npm install -g livesub
 livesub
 ```
 

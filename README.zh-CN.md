@@ -14,7 +14,7 @@
 需要 Node.js 22.15+，以及 Chrome 或 Edge（用于采集标签页音频）。
 
 ```bash
-npm install -g livesub@next
+npm install -g livesub
 livesub
 ```
 

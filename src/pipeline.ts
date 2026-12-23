@@ -57,6 +57,7 @@ import {
   qwenModelDir,
   qwenModelReady,
   resolveBin,
+  warmupQwenGpus,
   resolveRel,
   which,
   resolveConfig,
@@ -625,6 +626,12 @@ export class Pipeline {
     if (this.qwenDevice !== "cpu") qwenCmd.push("--device", this.qwenDevice);
     // Committed text and the provisional tail, one JSON object per line.
     qwenCmd.push("--stream-json");
+
+    // Started right after launch: let the startup warmup finish preparing the
+    // GPU shaders rather than do it a second time alongside it.
+    if (this.qwenDevice !== "cpu") {
+      await Promise.race([warmupQwenGpus(), new Promise((r) => setTimeout(r, 30000))]);
+    }
 
     const cmd = withLineBuffering(qwenCmd);
     log.info(`starting quickasr: ${cmd.join(" ")}`);
