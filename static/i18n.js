@@ -120,6 +120,12 @@ const LOCALES = {
       "以下各项只在使用大模型翻译（Claude、DeepSeek、Gemini 等）时生效。",
     "Downloads go to {dir}": "下载位置：{dir}",
     "Ready": "就绪",
+    "Ready · a smaller version is available ({size}); updating deletes the old files once it is downloaded":
+      "就绪 · 有更小的新版（{size}），下载完成后会删除旧文件",
+    "Ready · updating {pct}% · {done} / {size}": "就绪 · 正在更新 {pct}% · {done} / {size}",
+    "Ready · update paused at {pct}%": "就绪 · 更新已暂停，{pct}%",
+    "Ready · update failed: {error}": "就绪 · 更新失败：{error}",
+    "Update": "更新",
     "Ready — from {env}": "就绪（来自 {env}）",
     "{env} points to a missing directory: {dir}": "{env} 指向的目录不存在：{dir}",
     "Downloading {pct}% · {done} / {size}": "正在下载 {pct}% · {done} / {size}",

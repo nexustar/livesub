@@ -36,8 +36,8 @@ livesub（它从当前目录读取 `.env`）。
 
 | 语音识别 | 配置 |
 |---|---|
-| Qwen3-ASR 0.6B / 1.7B（本地） | 在页面中下载（int8 版本，1.2 / 2.8 GB）；1.7B 更准确，但需要性能较好的电脑。每个模型的延迟滑块旁边可以选择 CPU 或 GPU（Apple Silicon 上是 Metal，Linux 和 Windows 上是 Vulkan） |
-| Cohere Transcribe 2 Nano / 2B（本地） | 在页面中下载（0.9 / 4.3 GB）；支持 14 种语言（ar、de、el、en、es、fr、it、ja、ko、nl、pl、pt、vi、zh），Nano 在日语对话上比 Qwen 准确得多，CPU 占用也更低；2B 需要 GPU |
+| Qwen3-ASR 0.6B / 1.7B（本地） | 在页面中下载（8 位量化 GGUF，1.2 / 2.8 GB）；1.7B 更准确，但需要性能较好的电脑。每个模型的延迟滑块旁边可以选择 CPU 或 GPU（Apple Silicon 上是 Metal，Linux 和 Windows 上是 Vulkan） |
+| Cohere Transcribe 2 Nano / 2B（本地） | 在页面中下载（8 位量化 GGUF，0.5 / 2.3 GB）；支持 14 种语言（ar、de、el、en、es、fr、it、ja、ko、nl、pl、pt、vi、zh），Nano 在日语对话上比 Qwen 准确得多，CPU 占用也更低；2B 需要 GPU |
 | Qwen 云端 | `DASHSCOPE_API_KEY`（有背景音乐时最好的云端选项） |
 | OpenAI Realtime | `OPENAI_API_KEY`（干净人声效果最好） |
 | Gemini Live | `GEMINI_API_KEY` |
@@ -66,7 +66,9 @@ livesub（它从当前目录读取 `.env`）。
 
 `.env`（API key 和其他覆盖项）和 `livesub.toml`（额外的翻译后端）都从启动
 livesub 时所在的目录读取。全部选项见安装包中的 `.env.example` 和
-`livesub.toml.example`。模型默认下载到系统的数据目录（例如 macOS 上的
+`livesub.toml.example`。语音识别模型放在 quickasr 的缓存目录（macOS 和 Linux 上是
+`~/.cache/quickasr`，Windows 上是 `%LOCALAPPDATA%\quickasr`，可用 `QUICKASR_CACHE`
+修改），和 `quickasr` 命令共用一份；翻译模型下载到系统的数据目录（例如 macOS 上的
 `~/Library/Application Support/livesub`），可用 `LIVESUB_DATA_DIR` 修改；
 下载慢时可以设置 `HF_ENDPOINT` 使用 Hugging Face 镜像（例如
 `HF_ENDPOINT=https://hf-mirror.com`），翻译模型的镜像用 `MT_ENDPOINT` 设置。

@@ -1,18 +1,19 @@
-// Managed model downloads into DATA_DIR/models/: Qwen3-ASR from Hugging Face
-// (HF_ENDPOINT) and the translation models (MT_ENDPOINT). Each file streams
+// Managed model downloads: the speech models from Hugging Face (HF_ENDPOINT)
+// into quickasr's model cache, and the translation models (MT_ENDPOINT) into
+// DATA_DIR/models/. Each file streams
 // into <name>.part and is renamed into place only after its size (and sha256,
-// where published) checks out. Qwen files resume with a Range request; the
+// where published) checks out. Speech models resume with a Range request; the
 // small zstd translation files start over. Job state is in memory; the UI
 // polls GET /api/models while a download runs.
 
 import { createHash, type Hash } from "node:crypto";
-import { createReadStream, createWriteStream, mkdirSync, renameSync, rmSync, statSync, statfsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { createReadStream, createWriteStream, mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createZstdDecompress } from "node:zlib";
 
-import { DATA_DIR, QWEN_MODELS, qwenDevices, qwenManagedDir, qwenModel, qwenModelDir, qwenModelReady, qwenUnavailable, resolveConfig } from "./config.js";
+import { DATA_DIR, QWEN_MODELS, QWEN_MODELS_DIR, qwenDevices, qwenLegacyDirs, qwenLegacyInUse, qwenManagedDir, qwenModel, qwenModelDir, qwenModelReady, qwenUnavailable, resolveConfig, type QwenModel } from "./config.js";
 import { mtModelById, mtModelDir, mtModelId, mtModelReady, mtRoute } from "./mt.js";
 import { MT_MODELS, MT_RECORDS_URL, type MtModel } from "./mt-models.js";
 import { log } from "./util.js";
@@ -107,6 +108,20 @@ function managedState(d: Download): { state: ModelState; done: number; error?: s
   return { state, done: job ? job.done : bytesOnDisk(d), error: lastError.get(d.id) };
 }
 
+// A model from an earlier livesub that is still in use: ready, at the size it
+// takes on disk, with the state of the GGUF download that would replace it
+// where that is worth it.
+function legacyEntry(m: QwenModel, d: Download) {
+  const old = qwenLegacyInUse(m);
+  if (!old) return null;
+  const size = old.files.reduce((n, f) => n + fileSize(join(old.dir, f)), 0);
+  const job = jobs.get(d.id);
+  const error = lastError.get(d.id);
+  const state: ModelState = job ? "downloading" : error ? "error" : "absent";
+  const update = { state, size: totalSize(d), done: job ? job.done : bytesOnDisk(d), error };
+  return { size, state: "ready" as ModelState, done: size, ...(old.update || job ? { update } : {}) };
+}
+
 function mtEntry(m: MtModel) {
   const d = mtDownload(m);
   return { id: d.id, from: m.from, to: m.to, size: totalSize(d), dir: d.dir, managed: true, ...managedState(d) };
@@ -118,7 +133,8 @@ export function listModels() {
     available: !unavailable,
     unavailable_kind: unavailable?.kind,
     unavailable_reason: unavailable?.reason,
-    data_dir: DATA_DIR,
+    asr_dir: QWEN_MODELS_DIR,
+    mt_dir: join(DATA_DIR, "models"),
     // What the per-model device picker offers.
     devices: unavailable ? [] : qwenDevices(),
     models: QWEN_MODELS.map((m) => {
@@ -127,7 +143,8 @@ export function listModels() {
         const state: ModelState = qwenModelReady(m) ? "ready" : "missing";
         return { ...base, managed: false, env: m.envName, state, done: 0 };
       }
-      return { ...base, managed: true, ...managedState(qwenDownload(m.id)!) };
+      const d = qwenDownload(m.id)!;
+      return { ...base, managed: true, ...(legacyEntry(m, d) ?? managedState(d)) };
     }),
     // Only those on disk or downloading; the rest come via /api/mt-route.
     mt: MT_MODELS.map(mtEntry).filter((e) => e.state !== "absent" || e.done > 0),
@@ -138,6 +155,46 @@ export function mtRouteModels(from: string, to: string) {
   return mtRoute(from, to)?.map(mtEntry) ?? null;
 }
 
+// quickasr's own lock on a model dir in its cache: a file with the pid of the
+// process downloading there. Both write the same .part files, so livesub takes
+// it too. A lock whose process is gone is taken over, as quickasr does.
+const lockPath = (d: Download) => join(d.dir, ".download.lock");
+
+function lockedByOther(d: Download): boolean {
+  let pid: number;
+  let age: number;
+  try {
+    age = Date.now() - statSync(lockPath(d)).mtimeMs;
+    pid = Number.parseInt(readFileSync(lockPath(d), "utf8"), 10);
+  } catch {
+    return false; // no lock
+  }
+  if (pid === process.pid) return false; // left by a run that had our pid
+  if (!(pid > 0)) return age < 10_000; // just created, the pid not written yet
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function takeLock(d: Download): string | null {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(lockPath(d), `${process.pid}\n`, { flag: "wx" });
+      return null;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") return `cannot write to ${d.dir}: ${e instanceof Error ? e.message : String(e)}`;
+      if (lockedByOther(d)) return LOCKED;
+      rmSync(lockPath(d), { force: true });
+    }
+  }
+  return LOCKED;
+}
+
+const LOCKED = "quickasr is already downloading this model; try again when it is done";
+
 // Kick off a download in the background. Returns an error message when it
 // can't start; progress and failures are reported through listModels().
 export function startDownload(id: string): string | null {
@@ -147,19 +204,29 @@ export function startDownload(id: string): string | null {
     return q?.envDir ? `${q.envName} is set; that model dir is managed outside livesub` : `unknown model ${JSON.stringify(id)}`;
   }
   if (jobs.has(id)) return null;
-  if (d.ready()) return null;
+  const q = qwenModel(id);
+  const updating = Boolean(q && qwenLegacyInUse(q)?.update);
+  if (d.ready() && !updating) return null;
 
   try {
     mkdirSync(d.dir, { recursive: true });
   } catch (e) {
     return `cannot create ${d.dir}: ${e instanceof Error ? e.message : String(e)}`;
   }
+  if (!d.zstd) {
+    const err = takeLock(d);
+    if (err) return err;
+  }
+  const unlock = () => {
+    if (!d.zstd) rmSync(lockPath(d), { force: true });
+  };
   const done = bytesOnDisk(d);
   const need = totalSize(d) - done;
   try {
     const fs = statfsSync(d.dir);
     const free = fs.bavail * fs.bsize;
     if (free < need + DISK_MARGIN_BYTES) {
+      unlock();
       return `not enough disk space in ${d.dir}: need ${(need / 1e9).toFixed(1)} GB, ${(free / 1e9).toFixed(1)} GB free`;
     }
   } catch {
@@ -174,6 +241,7 @@ export function startDownload(id: string): string | null {
     try {
       for (const f of d.files) await downloadFile(d, f, job);
       log.info(`model download finished: ${d.id}`);
+      if (q && updating) removeLegacy(q);
     } catch (e) {
       if (job.abort.signal.aborted) {
         log.info(`model download cancelled: ${d.id}`);
@@ -183,16 +251,28 @@ export function startDownload(id: string): string | null {
         log.error(`model download failed: ${d.id}: ${msg}`);
       }
     } finally {
+      unlock();
       jobs.delete(id);
     }
   })();
   return null;
 }
 
+// The files an update replaced. Windows won't delete them under a running
+// session: tried again until it has ended.
+function removeLegacy(q: QwenModel): void {
+  try {
+    for (const dir of qwenLegacyDirs(q)) rmSync(dir, { recursive: true, force: true });
+    log.info(`old model files deleted: ${q.id}`);
+  } catch (e) {
+    log.info(`old model files of ${q.id} not deleted yet: ${e instanceof Error ? e.message : String(e)}`);
+    setTimeout(() => removeLegacy(q), 60_000).unref();
+  }
+}
+
 async function downloadFile(d: Download, f: DownloadFile, job: Job): Promise<void> {
   const dest = join(d.dir, f.name);
   if (fileSize(dest) === f.size) return;
-  mkdirSync(dirname(dest), { recursive: true }); // alignment_tokenizer/ in the Cohere repos
   const part = `${dest}.part`;
   // A compressed file can't resume mid-stream: drop what's there.
   let start = d.zstd ? 0 : fileSize(part);
@@ -280,7 +360,7 @@ async function hashPrefix(part: string | null, signal: AbortSignal): Promise<Has
   return hash;
 }
 
-// Stop a running download; Qwen's .part files stay so the next start resumes.
+// Stop a running download; a speech model's .part files stay so the next start resumes.
 export function cancelDownload(id: string): void {
   jobs.get(id)?.abort.abort();
 }
@@ -292,10 +372,25 @@ export function deleteModel(id: string): string | null {
     return q?.envDir ? `${q.envName} is set; that model dir is managed outside livesub` : `unknown model ${JSON.stringify(id)}`;
   }
   if (jobs.has(id)) return "download in progress; cancel it first";
-  rmSync(d.dir, { recursive: true, force: true });
-  // And the bf16 download from before int8, which would otherwise stay in use.
   const q = qwenModel(id);
-  if (q?.legacy) rmSync(join(DATA_DIR, "models", q.legacy.dirName), { recursive: true, force: true });
+  if (q) {
+    // quickasr's directory: only the model's own files.
+    if (lockedByOther(d)) return LOCKED;
+    for (const f of d.files) {
+      rmSync(join(d.dir, f.name), { force: true });
+      rmSync(join(d.dir, `${f.name}.part`), { force: true });
+    }
+    rmSync(lockPath(d), { force: true });
+    try {
+      rmdirSync(d.dir);
+    } catch {
+      /* not there, or holds something else */
+    }
+    // And earlier downloads, which would otherwise be used again.
+    for (const dir of qwenLegacyDirs(q)) rmSync(dir, { recursive: true, force: true });
+  } else {
+    rmSync(d.dir, { recursive: true, force: true });
+  }
   lastError.delete(id);
   log.info(`model deleted: ${d.id}`);
   return null;

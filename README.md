@@ -43,8 +43,8 @@ Choose them in **Settings → Backends**.
 
 | Speech-to-text | Setup |
 |---|---|
-| Qwen3-ASR 0.6B / 1.7B (local) | download from the page (int8 copies, 1.2 / 2.8 GB); 1.7B is more accurate but needs a fast computer. Next to each model's latency slider, pick CPU or a GPU (Metal on Apple Silicon, Vulkan on Linux and Windows) |
-| Cohere Transcribe 2 Nano / 2B (local) | download from the page (0.9 / 4.3 GB); 14 languages (ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh), Nano is much more accurate than Qwen on Japanese conversation and lighter on the CPU; 2B wants a GPU |
+| Qwen3-ASR 0.6B / 1.7B (local) | download from the page (8-bit GGUF, 1.2 / 2.8 GB); 1.7B is more accurate but needs a fast computer. Next to each model's latency slider, pick CPU or a GPU (Metal on Apple Silicon, Vulkan on Linux and Windows) |
+| Cohere Transcribe 2 Nano / 2B (local) | download from the page (8-bit GGUF, 0.5 / 2.3 GB); 14 languages (ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh), Nano is much more accurate than Qwen on Japanese conversation and lighter on the CPU; 2B wants a GPU |
 | Qwen Cloud | `DASHSCOPE_API_KEY` (best cloud option over music) |
 | OpenAI Realtime | `OPENAI_API_KEY` (best on clean speech) |
 | Gemini Live | `GEMINI_API_KEY` |
@@ -106,7 +106,10 @@ it in, again at every **Start** (no restart needed):
   See `livesub.toml.example` for every field. **Settings → Services**
   shows what livesub found, and can test a key.
 
-Models are downloaded to the platform data dir (e.g.
+Speech models are kept in quickasr's cache (`~/.cache/quickasr` on macOS
+and Linux, `%LOCALAPPDATA%\quickasr` on Windows; `QUICKASR_CACHE` moves
+it), so livesub and the `quickasr` command share one copy. Translation
+models go to the platform data dir (e.g.
 `~/Library/Application Support/livesub` on macOS) unless
 `LIVESUB_DATA_DIR` is set.
 

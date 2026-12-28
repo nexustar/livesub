@@ -304,9 +304,19 @@ function modelEl(m) {
   btn.type = "button";
   btn.addEventListener("click", () => {
     const action = btn.dataset.action;
-    if (action === "delete" && !confirm(t("Delete {label} ({size})?", { label: modelLabel(m), size: fmtBytes(m.size) }))) return;
+    const size = fmtBytes((modelsById.get(m.id) || m).size);  // an update changes it
+    if (action === "delete" && !confirm(t("Delete {label} ({size})?", { label: modelLabel(m), size }))) return;
     if (action) modelAction(m.id, action);
   });
+  // Replaces a model from an earlier version, which works until then.
+  const update = document.createElement("button");
+  update.className = "secondary";
+  update.type = "button";
+  update.hidden = true;
+  update.addEventListener("click", () => modelAction(m.id, update.dataset.action));
+  const btns = document.createElement("div");
+  btns.className = "model-btns";
+  btns.append(update, btn);
   const bar = document.createElement("div");
   bar.className = "model-bar";
   const fill = document.createElement("div");
@@ -339,9 +349,9 @@ function modelEl(m) {
   device.addEventListener("change", () => localStorage.setItem(LS_QWEN_DEVICE + m.id, device.value));
   chunk.append(ends[0], chunkInput, ends[1], chunkValue, device);
   applyI18n(chunk);
-  item.append(name, status, btn, bar, chunk);
+  item.append(name, status, btns, bar, chunk);
   (m.from ? mtModelsListEl : modelsListEl).appendChild(item);
-  el = { item, name, status, bar, fill, btn, chunk, chunkInput, device };
+  el = { item, name, status, bar, fill, btn, update, chunk, chunkInput, device };
   modelEls.set(m.id, el);
   return el;
 }
@@ -363,7 +373,8 @@ async function loadModels() {
   localUnavailable = data.available ? null : { kind: data.unavailable_kind, reason: data.unavailable_reason || "" };
   if (data.available) for (const m of data.models) modelsById.set(m.id, m);
   updateAsrModelHint();  // its wording depends on localUnavailable
-  modelsDirEl.textContent = t("Downloads go to {dir}", { dir: data.data_dir });
+  const dirs = [data.available && data.asr_dir, mt.length > 0 && data.mt_dir].filter(Boolean);
+  modelsDirEl.textContent = t("Downloads go to {dir}", { dir: dirs.join(", ") });
   for (const [id, el] of modelEls) {
     if (id.startsWith("mt-") && !mt.some((m) => m.id === id)) {
       el.item.remove();
@@ -378,24 +389,37 @@ async function loadModels() {
     el.name.textContent = modelLabel(m);
     const prev = modelPrev.get(m.id);
     if (prev && prev.state !== m.state) changed = true;
-    const pct = m.size ? Math.floor((m.done / m.size) * 100) : 0;
+    const dl = m.update || m;  // the download this row can show
+    const pct = dl.size ? Math.floor((dl.done / dl.size) * 100) : 0;
+    const progress = { pct, done: fmtBytes(dl.done), size: fmtBytes(dl.size) };
+    let rate = 0;
+    if (prev && prev.dlState === "downloading" && now > prev.t) rate = ((dl.done - prev.done) / (now - prev.t)) * 1000;
+    const speed = rate > 0 ? ` · ${fmtBytes(rate)}/s` : "";
     let status = "";
     let action = "";
     switch (m.state) {
       case "ready":
         status = m.managed ? t("Ready") : t("Ready — from {env}", { env: m.env });
         action = m.managed ? "delete" : "";
+        if (!m.update) break;
+        if (dl.state === "downloading") {
+          busy = true;
+          action = "";
+          status = t("Ready · updating {pct}% · {done} / {size}", progress) + speed;
+        } else if (dl.state === "error") {
+          status = t("Ready · update failed: {error}", { error: dl.error });
+        } else if (dl.done > 0) {
+          status = t("Ready · update paused at {pct}%", { pct });
+        } else {
+          status = t("Ready · a smaller version is available ({size}); updating deletes the old files once it is downloaded", progress);
+        }
         break;
       case "missing":
         status = t("{env} points to a missing directory: {dir}", { env: m.env, dir: m.dir });
         break;
       case "downloading": {
         busy = true;
-        status = t("Downloading {pct}% · {done} / {size}", { pct, done: fmtBytes(m.done), size: fmtBytes(m.size) });
-        if (prev && prev.state === "downloading" && now > prev.t) {
-          const rate = ((m.done - prev.done) / (now - prev.t)) * 1000;
-          if (rate > 0) status += ` · ${fmtBytes(rate)}/s`;
-        }
+        status = t("Downloading {pct}% · {done} / {size}", progress) + speed;
         action = "cancel";
         break;
       }
@@ -409,15 +433,20 @@ async function loadModels() {
     }
     el.status.textContent = m.state === "downloading" ? status : `${fmtBytes(m.size)} · ${status}`;
     el.status.classList.toggle("err", m.state === "error" || m.state === "missing");
-    el.bar.hidden = !(m.state === "downloading" || (m.state === "absent" && m.done > 0));
+    el.bar.hidden = !(dl.state === "downloading" || (dl.state === "absent" && dl.done > 0));
     el.fill.style.width = `${pct}%`;
     el.btn.hidden = !action;
     el.btn.dataset.action = action;
     el.btn.textContent = t({ download: m.done > 0 ? "Resume" : "Download", cancel: "Cancel", delete: "Delete" }[action] || "");
+    el.update.hidden = !m.update;
+    if (m.update) {
+      el.update.dataset.action = dl.state === "downloading" ? "cancel" : "download";
+      el.update.textContent = t(dl.state === "downloading" ? "Cancel" : "Update");
+    }
     el.chunk.hidden = m.state !== "ready" || Boolean(m.from);
     el.chunkInput.setAttribute("aria-label", t("{label}: latency vs. CPU", { label: m.label }));
     if (!m.from) fillDevices(el.device, data.devices || [], m);
-    modelPrev.set(m.id, { state: m.state, done: m.done, t: now });
+    modelPrev.set(m.id, { state: m.state, dlState: dl.state, done: dl.done, t: now });
   }
   // A model that finished (or was deleted) changes the ASR dropdown.
   if (changed) loadBackends();

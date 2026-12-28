@@ -525,8 +525,13 @@ body.settings-open #history { display: none; }
   overflow-wrap: anywhere;
 }
 #settings-panel .model-status.err { color: #ef4444; }
+.model-item > button,
+.model-btns { grid-area: btn; }
+.model-btns {
+  display: flex;
+  gap: 6px;
+}
 .model-item button {
-  grid-area: btn;
   font-size: 12px;
   padding: 5px 12px;
 }

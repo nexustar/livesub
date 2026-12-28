@@ -52,10 +52,11 @@ function keepOnlyPlatformPackage(appDir, key) {
   const dir = join(modules, SCOPE);
   const names = existsSync(dir) ? readdirSync(dir) : [];
   for (const name of names) if (name !== key) rmSync(join(dir, name), { recursive: true });
-  // Linux and Windows builds load libggml from next to the binary, and fail
-  // to start without it. macOS links it in.
-  const files = key.startsWith("win32-") ? ["quickasr.exe", "ggml.dll"]
-    : key.startsWith("linux-") ? ["quickasr", "libggml.so"] : ["quickasr"];
+  // The binary loads libquickasr (from 0.8 on) from next to it, and on Linux
+  // and Windows libggml too, and fails to start without them. macOS links
+  // ggml in.
+  const files = key.startsWith("win32-") ? ["quickasr.exe", "quickasr.dll", "ggml.dll"]
+    : key.startsWith("linux-") ? ["quickasr", "libquickasr.so", "libggml.so"] : ["quickasr", "libquickasr.dylib"];
   for (const f of files) {
     if (!existsSync(join(dir, key, f))) throw new Error(`the packed app has no ${SCOPE}/${key}/${f}`);
   }

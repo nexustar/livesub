@@ -622,8 +622,9 @@ export class Pipeline {
     // Chunk size is the user's latency / CPU trade-off (Settings slider). Too
     // small for the machine and processing falls behind, so latency grows.
     qwenCmd.push("--stream-chunk-sec", String(this.qwenChunkSec));
-    // The device is the user's pick next to the slider; cpu is the binary's default.
-    if (this.qwenDevice !== "cpu") qwenCmd.push("--device", this.qwenDevice);
+    // The device is the user's pick next to the slider. Always named: without it
+    // quickasr picks one itself (from 0.8 on, the GPU on Apple silicon).
+    qwenCmd.push("--device", this.qwenDevice);
     // Committed text and the provisional tail, one JSON object per line.
     qwenCmd.push("--stream-json");
 
@@ -697,16 +698,7 @@ export class Pipeline {
         for (let nl = errPending.indexOf("\n"); nl >= 0; nl = errPending.indexOf("\n")) {
           const line = errPending.slice(0, nl).trim();
           errPending = errPending.slice(nl + 1);
-          if (!line) continue;
-          log.info(`${label}: ${line}`);
-          // The GPU ran out of memory (or is gone): quickasr exits. Say which
-          // setting to change rather than leave the captions silent.
-          if (/GPU computation failed|no device named|no device \S+$/.test(line)) {
-            void this.safeSendJson({
-              type: "error",
-              message: `Local ASR on ${this.qwenDevice} failed (${line}). Pick another device for this model in Settings.`,
-            });
-          }
+          if (line) log.info(`${label}: ${line}`);
         }
       });
     }
@@ -836,11 +828,26 @@ export class Pipeline {
           const line = pending.slice(0, nl).trim();
           pending = pending.slice(nl + 1);
           if (!line) continue;
-          let upd: { commit?: unknown; tail?: unknown };
+          let upd: { commit?: unknown; tail?: unknown; error?: { code?: unknown; message?: unknown } };
           try {
             upd = JSON.parse(line);
           } catch {
             log.warning(`${label}: non-JSON line: ${line.slice(0, 120)}`);
+            continue;
+          }
+          // Its last line when it fails, before it exits (codes: quickasr's
+          // docs/streaming.md). bad_audio: stopped before anything was heard.
+          if (upd?.error) {
+            const { code, message } = upd.error;
+            log.warning(`${label} failed: ${code}: ${message}`);
+            if (code === "bad_audio") continue;
+            const device = code === "gpu_failed" || code === "no_device";
+            await this.safeSendJson({
+              type: "error",
+              message: device
+                ? `Local ASR on ${this.qwenDevice} failed (${message}). Pick another device for this model in Settings.`
+                : `Local ASR failed: ${message}`,
+            });
             continue;
           }
           // Skip objects that are not updates, so new kinds of lines can be added.
