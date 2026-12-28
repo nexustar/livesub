@@ -38,7 +38,7 @@ import {
   qwenUnavailable,
 } from "./config.js";
 import { generateHints } from "./hints.js";
-import { cancelDownload, deleteModel, listModels, mtRouteModels, startDownload } from "./models.js";
+import { cancelDownload, deleteModel, deleteOldFiles, listModels, mtRouteModels, startDownload } from "./models.js";
 import { mtLangCode } from "./mt.js";
 import { liveTranslateTarget, Pipeline } from "./pipeline.js";
 import { listProviderModels } from "./providers.js";
@@ -160,7 +160,7 @@ async function handleHints(req: IncomingMessage, res: ServerResponse): Promise<v
 
 // ---------- /api/models ----------
 
-// POST /api/models/:id/download|cancel|warmup, DELETE /api/models/:id. POSTs must
+// POST /api/models/:id/download|cancel|warmup|delete-old, DELETE /api/models/:id. POSTs must
 // carry a JSON content type: that forces a CORS preflight, so another site
 // open in the browser can't start a multi-GB download on this server.
 function handleModel(req: IncomingMessage, res: ServerResponse, id: string, action: string | undefined): void {
@@ -178,7 +178,8 @@ function handleModel(req: IncomingMessage, res: ServerResponse, id: string, acti
       const device = qwenDevices().find((d) => d.name === new URL(req.url ?? "", "http://x").searchParams.get("device"));
       if (q && device) void warmupQwenModel(q, device.name);
       err = q && device ? null : "unknown model or device";
-    } else if (action === "download") err = startDownload(id);
+    } else if (action === "delete-old") err = deleteOldFiles(id);
+    else if (action === "download") err = startDownload(id);
     else {
       cancelDownload(id);
       err = null;
@@ -314,7 +315,7 @@ const httpServer = createServer((req, res) => {
     sendJson(res, 200, mtRouteInfo(q.get("source") ?? "", q.get("target") ?? ""));
     return;
   }
-  const modelRoute = /^\/api\/models\/([\w-]+)(?:\/(download|cancel|warmup))?$/.exec(path);
+  const modelRoute = /^\/api\/models\/([\w-]+)(?:\/(download|cancel|warmup|delete-old))?$/.exec(path);
   if (modelRoute) {
     handleModel(req, res, modelRoute[1], modelRoute[2]);
     return;

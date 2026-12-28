@@ -231,6 +231,9 @@ async function startServer() {
     stdio: "pipe",
     env: {
       ...process.env,
+      // In the App Store's sandbox quickasr's cache can't be shared with its
+      // command: the speech models stay in livesub's data dir, with the others.
+      ...(process.mas && { QUICKASR_CACHE: join(app.getPath("appData"), "livesub") }),
       LIVESUB_CONFIG_DIR: CONFIG_DIR,
       LIVESUB_HOST: "127.0.0.1",
       LIVESUB_PORT: String(port),

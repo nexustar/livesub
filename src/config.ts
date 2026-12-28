@@ -1022,6 +1022,14 @@ export function qwenLegacyInUse(m: QwenModel): { dir: string; files: string[]; u
   return i < 0 ? null : { ...m.legacy[i], dir: dirs[i] };
 }
 
+// Earlier downloads on disk that nothing uses: the GGUF one is there, possibly
+// downloaded with the quickasr command.
+export function qwenLegacyUnused(m: QwenModel): string[] {
+  if (m.envDir || !qwenModelReady(m)) return [];
+  const used = qwenLegacyInUse(m)?.dir;
+  return qwenLegacyDirs(m).filter((d) => d !== used && existsSync(d));
+}
+
 // Absolute model dir: the env-configured dir when set, else the managed one
 // (or an earlier download, see qwenLegacyInUse).
 export function qwenModelDir(m: QwenModel): string {

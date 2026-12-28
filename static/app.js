@@ -378,7 +378,7 @@ async function loadModels() {
   localUnavailable = data.available ? null : { kind: data.unavailable_kind, reason: data.unavailable_reason || "" };
   if (data.available) for (const m of data.models) modelsById.set(m.id, m);
   updateAsrModelHint();  // its wording depends on localUnavailable
-  const dirs = [data.available && data.asr_dir, mt.length > 0 && data.mt_dir].filter(Boolean);
+  const dirs = [...new Set([data.available && data.asr_dir, mt.length > 0 && data.mt_dir].filter(Boolean))];
   modelsDirEl.textContent = t("Downloads go to {dir}", { dir: dirs.join(", ") });
   for (const [id, el] of modelEls) {
     if (id.startsWith("mt-") && !mt.some((m) => m.id === id)) {
@@ -411,7 +411,10 @@ async function loadModels() {
           action = "";
           status = t("Ready · preparing the GPU…");
         }
-        if (!m.update) break;
+        if (!m.update) {
+          if (m.old_size && !m.warming) status = t("Ready · files of an older version, no longer used, take {size}", { size: fmtBytes(m.old_size) });
+          break;
+        }
         if (dl.state === "downloading") {
           busy = true;
           action = "";
@@ -448,8 +451,12 @@ async function loadModels() {
     el.btn.hidden = !action;
     el.btn.dataset.action = action;
     el.btn.textContent = t({ download: m.done > 0 ? "Resume" : "Download", cancel: "Cancel", delete: "Delete" }[action] || "");
-    el.update.hidden = !m.update;
-    if (m.update) {
+    const oldFiles = !m.update && m.state === "ready" && m.old_size > 0;
+    el.update.hidden = !m.update && !oldFiles;
+    if (oldFiles) {
+      el.update.dataset.action = "delete-old";
+      el.update.textContent = t("Delete old files");
+    } else if (m.update) {
       el.update.dataset.action = dl.state === "downloading" ? "cancel" : "download";
       el.update.textContent = t(dl.state === "downloading" ? "Cancel" : "Update");
     }

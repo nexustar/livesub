@@ -129,6 +129,8 @@ const LOCALES = {
     "Ready · update paused at {pct}%": "就绪 · 更新已暂停，{pct}%",
     "Ready · update failed: {error}": "就绪 · 更新失败：{error}",
     "Update": "更新",
+    "Ready · files of an older version, no longer used, take {size}": "就绪 · 旧版文件已不再使用，占 {size}",
+    "Delete old files": "删除旧文件",
     "Ready — from {env}": "就绪（来自 {env}）",
     "{env} points to a missing directory: {dir}": "{env} 指向的目录不存在：{dir}",
     "Downloading {pct}% · {done} / {size}": "正在下载 {pct}% · {done} / {size}",

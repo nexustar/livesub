@@ -7,13 +7,13 @@
 // polls GET /api/models while a download runs.
 
 import { createHash, type Hash } from "node:crypto";
-import { createReadStream, createWriteStream, mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
+import { createReadStream, createWriteStream, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createZstdDecompress } from "node:zlib";
 
-import { DATA_DIR, QWEN_MODELS, QWEN_MODELS_DIR, qwenDefaultDevice, qwenDevices, qwenLegacyDirs, qwenLegacyInUse, qwenManagedDir, qwenModel, qwenModelDir, qwenModelReady, qwenModelWarming, qwenUnavailable, resolveConfig, warmupQwenModel, type QwenModel } from "./config.js";
+import { DATA_DIR, QWEN_MODELS, QWEN_MODELS_DIR, qwenDefaultDevice, qwenDevices, qwenLegacyDirs, qwenLegacyInUse, qwenLegacyUnused, qwenManagedDir, qwenModel, qwenModelDir, qwenModelReady, qwenModelWarming, qwenUnavailable, resolveConfig, warmupQwenModel, type QwenModel } from "./config.js";
 import { mtModelById, mtModelDir, mtModelId, mtModelReady, mtRoute } from "./mt.js";
 import { MT_MODELS, MT_RECORDS_URL, type MtModel } from "./mt-models.js";
 import { log } from "./util.js";
@@ -122,6 +122,26 @@ function legacyEntry(m: QwenModel, d: Download) {
   return { size, state: "ready" as ModelState, done: size, ...(old.update || job ? { update } : {}) };
 }
 
+function dirSize(dir: string): number {
+  try {
+    return readdirSync(dir, { recursive: true }).reduce<number>((n, f) => {
+      const st = statSync(join(dir, String(f)));
+      return n + (st.isFile() ? st.size : 0);
+    }, 0);
+  } catch {
+    return 0; // being deleted
+  }
+}
+
+// Deletes an earlier livesub's files of a model that no longer uses them.
+export function deleteOldFiles(id: string): string | null {
+  const q = qwenModel(id);
+  if (!q) return `unknown model ${JSON.stringify(id)}`;
+  if (jobs.has(id)) return "download in progress; cancel it first";
+  removeLegacy(q);
+  return null;
+}
+
 function mtEntry(m: MtModel) {
   const d = mtDownload(m);
   return { id: d.id, from: m.from, to: m.to, size: totalSize(d), dir: d.dir, managed: true, ...managedState(d) };
@@ -151,7 +171,8 @@ export function listModels() {
         return { ...base, managed: false, env: m.envName, state, done: 0 };
       }
       const d = qwenDownload(m.id)!;
-      return { ...base, managed: true, ...(legacyEntry(m, d) ?? managedState(d)) };
+      const old_size = qwenLegacyUnused(m).reduce((n, dir) => n + dirSize(dir), 0);
+      return { ...base, managed: true, old_size, ...(legacyEntry(m, d) ?? managedState(d)) };
     }),
     // Only those on disk or downloading; the rest come via /api/mt-route.
     mt: MT_MODELS.map(mtEntry).filter((e) => e.state !== "absent" || e.done > 0),
@@ -270,7 +291,7 @@ export function startDownload(id: string): string | null {
 // session: tried again until it has ended.
 function removeLegacy(q: QwenModel): void {
   try {
-    for (const dir of qwenLegacyDirs(q)) rmSync(dir, { recursive: true, force: true });
+    for (const dir of qwenLegacyUnused(q)) rmSync(dir, { recursive: true, force: true });
     log.info(`old model files deleted: ${q.id}`);
   } catch (e) {
     log.info(`old model files of ${q.id} not deleted yet: ${e instanceof Error ? e.message : String(e)}`);
