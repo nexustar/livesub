@@ -4,6 +4,9 @@ productName: LiveSub
 # Only in the app: in package.json, npm would ship desktop/ with the package.
 extraMetadata:
   main: desktop/main.mjs
+  # Linux: the running app's ID, also written to the .desktop file as
+  # StartupWMClass; they must match for the desktop to show the app's icon.
+  desktopName: livesub.desktop
 directories:
   output: release
   buildResources: desktop/build

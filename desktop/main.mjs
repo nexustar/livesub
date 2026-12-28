@@ -345,6 +345,9 @@ function titleBarOptions() {
   return { titleBarStyle: "hidden", titleBarOverlay: { color: "#0a0a0a", symbolColor: "#999999", height: TOOLBAR_HEIGHT - 1 } };
 }
 
+// Linux takes a window's icon only from here, not from the AppImage.
+const windowIcon = process.platform === "linux" ? { icon: join(ROOT, "static", "icon-192.png") } : {};
+
 function createMainWindow() {
   mainWindow = new BrowserWindow({
     ...savedBounds("mainBounds", { width: 960, height: 680 }),
@@ -353,6 +356,7 @@ function createMainWindow() {
     title: "LiveSub",
     backgroundColor: "#0a0a0a",
     ...titleBarOptions(),
+    ...windowIcon,
     webPreferences: {
       preload: join(ROOT, "desktop", "preload.cjs"),
       additionalArguments: [`--livesub-languages=${app.getPreferredSystemLanguages().join(",")}`],
@@ -394,6 +398,7 @@ function overlayOptions() {
     backgroundColor: "#00000000",
     hasShadow: false,
     ...(process.platform === "darwin" ? { type: "panel" } : {}),
+    ...windowIcon,
     alwaysOnTop: true,
     fullscreenable: false,
     maximizable: false,
