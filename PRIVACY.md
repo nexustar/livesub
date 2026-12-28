@@ -26,7 +26,7 @@ it what that backend needs, directly from your computer:
 
 - Speech-to-text (Qwen Cloud, OpenAI, Gemini): the captured audio.
 - Translation (DeepSeek, Anthropic Claude, Google Gemini, or one you add):
-  the caption text, and the scene notes and glossary you enter.
+  the caption text, and the scene summary and glossary you enter.
 - Research: the topic you type, to the search service you pick.
 
 These services handle the data under their own privacy policies and your
