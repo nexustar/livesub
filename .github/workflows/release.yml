@@ -201,6 +201,8 @@ jobs:
           codesign --verify --deep --strict release/mas-arm64/LiveSub.app
           pkgutil --check-signature release/mas-arm64/*.pkg
 
+      # What's New is .github/release-notes/<tag>.app-store.txt, else a
+      # generic line; it can't be edited once the version is in review.
       # deliver uploads the .pkg, creates the version, sets What's New (only
       # the files in metadata/ are sent; the rest of the listing is kept) and
       # submits once the build has processed. Fails if a version is still in
@@ -210,8 +212,11 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           mkdir -p "$RUNNER_TEMP/metadata/en-US"
-          printf 'Bug fixes and improvements. Full notes: https://github.com/%s/releases/tag/%s\n' \
-              "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" > "$RUNNER_TEMP/metadata/en-US/release_notes.txt"
+          whatsnew=".github/release-notes/$GITHUB_REF_NAME.app-store.txt"
+          if [ -f "$whatsnew" ]; then cat "$whatsnew"; else
+            printf 'Bug fixes and improvements. Full notes: https://github.com/%s/releases/tag/%s\n' \
+                "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
+          fi > "$RUNNER_TEMP/metadata/en-US/release_notes.txt"
           jq -n --arg id "$KEY_ID" --arg issuer "$ISSUER" --arg key "$KEY" \
               '{key_id: $id, issuer_id: $issuer, key: $key}' > "$RUNNER_TEMP/api-key.json"
           command -v fastlane > /dev/null || gem install fastlane --no-document
@@ -228,7 +233,8 @@ jobs:
           ISSUER: ${{ secrets.APPLE_API_ISSUER }}
 
   # The desktop installers on a GitHub Release for the tag (a prerelease for
-  # vX.Y.Z-*). The notes say how to open the unsigned ones.
+  # vX.Y.Z-*). The notes: .github/release-notes/<tag>.md if there is one, then
+  # how to open the installers.
   desktop-release:
     needs: desktop
     if: startsWith(github.ref, 'refs/tags/v')
@@ -236,6 +242,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v4
         with:
           pattern: desktop-*
@@ -254,13 +262,15 @@ jobs:
             mac='- **macOS** (Apple Silicon only, unsigned): open the `.dmg`, drag LiveSub to Applications, then run
             `xattr -cr /Applications/LiveSub.app` once, or macOS reports the app as damaged.'
           fi
-          { printf 'Desktop app installers:\n\n%s\n' "$mac"; cat <<'NOTES'; } > notes.md
+          case "$GITHUB_REF_NAME" in *-*) pre=--prerelease npm=livesub@next ;; *) pre= npm=livesub ;; esac
+          new=".github/release-notes/$GITHUB_REF_NAME.md"
+          { if [ -f "$new" ]; then cat "$new"; printf '\n## Install\n\n'; fi
+            printf 'Desktop app installers:\n\n%s\n' "$mac"; cat <<NOTES; } > notes.md
           - **Windows**: SmartScreen warns about an unknown publisher; choose *More info* → *Run anyway*.
-          - **Linux** (x86-64): `chmod +x LiveSub-*.AppImage`, then run it.
+          - **Linux** (x86-64): \`chmod +x LiveSub-*.AppImage\`, then run it.
 
           Local speech-to-text downloads its model in Settings → Backends on first use.
-          The command-line version is on npm: `npm install -g livesub`.
+          The command-line version is on npm: \`npm install -g $npm\`.
           NOTES
-          case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre= ;; esac
           gh release create "$GITHUB_REF_NAME" $pre --title "$GITHUB_REF_NAME" --notes-file notes.md \
               release/*.dmg release/*.exe release/*.AppImage

@@ -1,0 +1,9 @@
+• Captions from the local speech models appear about a second sooner.
+• Local speech recognition now uses the GPU by default: faster, and it leaves the CPU free. You can switch back in Settings → Backends.
+• New Cohere speech models: a small, fast one (0.5 GB) and a more accurate one (2.3 GB), for 14 languages.
+• Gemini Live Translate: speech recognition and translation in one step, with your own Gemini API key.
+• API keys, additional AI models and download mirrors can be set in Settings → Services.
+• First use now guides you through choosing a speech model and a translation.
+• If speech recognition or a download fails, the app tells you why.
+
+Speech models you already downloaded keep working.
