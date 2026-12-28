@@ -180,6 +180,11 @@ async function loadBackends() {
     return;
   }
   populateBackendSelect(asrBackendSel, data.asr || [], localStorage.getItem(LS_ASR));
+  // New user with nothing to run yet: the model the download card recommends.
+  if (!localStorage.getItem(LS_ASR) && asrModelMissing()) {
+    const id = Object.keys(WELCOME_MODELS).find((k) => WELCOME_MODELS[k].recommended);
+    if ([...asrBackendSel.options].some((o) => o.value === id)) asrBackendSel.value = id;
+  }
   updateAsrModelHint();
   // Migrate old single "claude" value (pre-variant split) → claude-haiku.
   let savedTr = localStorage.getItem(LS_TR);
@@ -215,7 +220,8 @@ const mtModelsListEl = document.getElementById("mt-models-list");
 const modelsDirEl = document.getElementById("models-dir");
 const modelEls = new Map();  // id -> {status, bar, fill, btn}
 const modelPrev = new Map();  // id -> {state, done, t} from the last poll
-const modelsById = new Map();  // id -> latest /api/models entry
+const modelsById = new Map();  // speech model id -> latest /api/models entry
+let mtModels = null;  // its translation models: those on disk or downloading
 let localUnavailable = null;  // {kind, reason} when there's no local qwen_asr
 let modelsPollTimer = null;
 const asrModelHintEl = document.getElementById("asr-model-hint");
@@ -223,6 +229,7 @@ const asrModelHintText = asrModelHintEl.querySelector("span");
 const asrModelHintBtn = asrModelHintEl.querySelector("button");
 
 const MODEL_MISSING_STATUS = "download the speech-to-text model first";
+const LOADING_STATUS = "loading the speech model…";
 const PREPARING_STATUS = "preparing the GPU for this model, once only (about half a minute); captions will catch up…";
 
 function asrModelMissing() {
@@ -254,7 +261,7 @@ function updateAsrModelHint() {
   } else if (m.state === "ready") {
     text = t("Downloaded — loading…");  // the select is about to refresh
   } else if (m.state === "error") {
-    text = t("Download failed: {error}", { error: m.error });
+    text = t("Download failed: {error}", { error: downloadError(m) });
     btn = t("Retry");
   } else {
     text = m.done > 0
@@ -272,6 +279,16 @@ asrModelHintBtn.addEventListener("click", () => modelAction(asrBackendSel.value,
 
 function fmtBytes(n) {
   return n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.round(n / 1e6)} MB`;
+}
+
+// Why a download failed, and what to do where that is known.
+function downloadError(m) {
+  if (!m.net_error) return m.error;
+  const { kind, host } = m.net_error;
+  if (kind === "interrupted") return t("the connection to {host} broke off; try again", { host });
+  return desktop
+    ? t("can't reach {host}. Check the network, or set a mirror in Settings → Services", { host })
+    : t("can't reach {host}. Check the network, or set a mirror in livesub.toml: {key} under [mirrors]", { host, key: m.from ? "mt" : "hf" });
 }
 
 async function modelAction(id, action, query = "") {
@@ -307,6 +324,12 @@ function modelEl(m) {
     const action = btn.dataset.action;
     const size = fmtBytes((modelsById.get(m.id) || m).size);  // an update changes it
     if (action === "delete" && !confirm(t("Delete {label} ({size})?", { label: modelLabel(m), size }))) return;
+    // Nothing to run yet: the model being downloaded is the one to use.
+    if (action === "download" && modelsById.has(m.id) && asrModelMissing() && asrBackendSel.value !== m.id
+        && modelsById.get(asrBackendSel.value)?.state !== "downloading") {
+      asrBackendSel.value = m.id;
+      asrBackendSel.dispatchEvent(new Event("change"));
+    }
     if (action) modelAction(m.id, action);
   });
   // Replaces a model from an earlier version, which works until then.
@@ -372,6 +395,7 @@ async function loadModels() {
   }
   // Qwen rows only when the qwen_asr binary was found.
   const mt = data.mt || [];
+  mtModels = mt;
   modelsSection.hidden = !data.available;
   mtModelsSection.hidden = mt.length === 0;
   modelsDirEl.hidden = modelsSection.hidden && mtModelsSection.hidden;
@@ -420,7 +444,7 @@ async function loadModels() {
           action = "";
           status = t("Ready · updating {pct}% · {done} / {size}", progress) + speed;
         } else if (dl.state === "error") {
-          status = t("Ready · update failed: {error}", { error: dl.error });
+          status = t("Ready · update failed: {error}", { error: downloadError(dl) });
         } else if (dl.done > 0) {
           status = t("Ready · update paused at {pct}%", { pct });
         } else {
@@ -437,7 +461,7 @@ async function loadModels() {
         break;
       }
       case "error":
-        status = t("Failed: {error}", { error: m.error });
+        status = t("Failed: {error}", { error: downloadError(m) });
         action = "download";
         break;
       default:
@@ -515,6 +539,7 @@ async function updateMtHint() {
   if (seq !== mtRouteSeq) return;  // the pair changed meanwhile
   mtRoute = data;
   renderMtHint();
+  renderWelcome();
 }
 
 function renderMtHint() {
@@ -551,7 +576,7 @@ function renderMtHint() {
       const size = sum(missing, "size");
       text = t("Downloading {pct}% of {size}…", { pct: Math.floor((sum(missing, "done") / size) * 100), size: fmtBytes(size) });
     } else if (failed) {
-      text = t("Download failed: {error}", { error: failed.error });
+      text = t("Download failed: {error}", { error: downloadError(failed) });
       btn = t("Retry");
       err = true;
     } else if (missing.length) {
@@ -863,6 +888,11 @@ const flowListEl = flowEl.querySelector(".flow-list");
 const flowItems = new Map();  // sid -> element
 let flowOpen = false;
 let flowFloor = -Infinity;    // sentences up to this sid are not (or no longer) shown
+
+// The local model is up: it hears what is said from now on.
+function statusListening() {
+  if (statusMsg[0] === PREPARING_STATUS || statusMsg[0] === LOADING_STATUS) setStatus("listening");
+}
 
 function setStatus(msg, vars) {
   statusMsg = [msg, vars];
@@ -1398,12 +1428,14 @@ function connect() {
         break;
       case "transcript": {
         gotTranscript = true;
+        statusListening();
         const s = getOrCreate(msg.sid);
         s.src += msg.text;
         render();
         break;
       }
       case "transcript_replace": {
+        statusListening();
         // Used by backends that stream a cumulative transcript that
         // revises itself mid-segment (DashScope qwen3-asr-flash-realtime).
         // Overwrite src wholesale instead of appending.
@@ -1499,9 +1531,10 @@ function connect() {
         }
         break;
       case "asr_session": {
-        // asr_session events: {state: "preparing"|"open"|"reset"|"go_away"}.
+        // asr_session events: {state: "preparing"|"loading"|"loaded"|"open"|"reset"|"go_away"}.
         if (msg.state === "preparing") setStatus(PREPARING_STATUS);
-        else if (statusMsg[0] === PREPARING_STATUS) setStatus("listening");
+        else if (msg.state === "loading") setStatus(LOADING_STATUS);
+        else statusListening();
         // Status bar stays at "listening" — the per-turn counter was
         // diagnostic noise for normal users (Gemini Live increments it
         // every sentence). The debug badge still reflects the count.
@@ -2146,6 +2179,9 @@ function settingsLink(text, tab) {
 }
 
 function renderWelcome() {
+  // Not known yet whether local translation has its models: no card for now
+  // rather than one that changes.
+  if (welcomeEl.hidden && translateBackendSel.value === "local" && !(mtRoute && mtModels)) return;
   const show = asrBackendSel.options.length > 0 && !recording &&
     historyEl.children.length === 0 && sentences.size === 0;
   welcomeEl.hidden = !show;
@@ -2156,8 +2192,14 @@ function renderWelcome() {
     return;
   }
   if (asrModelMissing() && modelsById.has(asrBackendSel.value)) {
-    showWelcome("download", welcomeDownload);
+    // Another model picked in Settings gets a row too.
+    showWelcome(`download:${WELCOME_MODELS[asrBackendSel.value] ? "" : asrBackendSel.value}`, welcomeDownload);
     updateWelcomeDownload();
+    return;
+  }
+  if (translationMissing()) {
+    showWelcome(`translate:${llmBackend()?.value}`, welcomeTranslate);
+    updateWelcomeTranslate();
     return;
   }
   // Keyed on what the summary shows, so edits in Settings refresh it.
@@ -2169,6 +2211,7 @@ function showWelcome(key, build) {
   if (key === welcomeKey) return;
   welcomeKey = key;
   welcomeDl = null;
+  welcomeMt = null;
   welcomeCard.replaceChildren(...build());
 }
 
@@ -2196,15 +2239,22 @@ function welcomeNoBackend() {
 
 // The models a new user picks between on the download card (English; t() at use).
 const WELCOME_MODELS = {
-  "qwen-small": { name: "Standard", note: "Fast, runs on most computers.", recommended: true },
-  "qwen-large": { name: "High accuracy", note: "More accurate, needs a fast computer." },
+  "cohere-small": { name: "Standard", note: "Fast, runs on most computers. 14 languages, including English, Chinese, Japanese and Korean.", recommended: true },
+  "qwen-large": { name: "More languages", note: "30 languages, better at Chinese. Best with a discrete GPU or Apple silicon." },
 };
+
+// In the order above, then a model picked in Settings.
+function welcomeRank(id) {
+  const i = Object.keys(WELCOME_MODELS).indexOf(id);
+  return i < 0 ? Infinity : i;
+}
 
 function welcomeDownload() {
   welcomeDl = new Map();
-  const rows = [...modelsById.values()].filter((m) => m.managed && WELCOME_MODELS[m.id]).map((m) => {
-    const info = WELCOME_MODELS[m.id];
-    const name = h("span", { className: "model-name" }, t(info.name),
+  const rows = [...modelsById.values()].filter((m) => m.managed && (WELCOME_MODELS[m.id] || m.id === asrBackendSel.value))
+    .sort((a, b) => welcomeRank(a.id) - welcomeRank(b.id)).map((m) => {
+    const info = WELCOME_MODELS[m.id] || {};
+    const name = h("span", { className: "model-name" }, info.name ? t(info.name) : m.label,
       info.recommended ? h("span", { className: "tag" }, t("recommended")) : "");
     const status = h("span", { className: "model-status" });
     const btn = h("button", { type: "button" });
@@ -2216,11 +2266,14 @@ function welcomeDownload() {
   });
   const missing = [...modelsById.values()].filter((m) => m.state === "missing")
     .map((m) => h("p", { className: "muted" }, t("{env} in .env points to a missing directory: {dir}", { env: m.env, dir: m.dir })));
+  const more = settingsLink(t("More models"), "backends");
+  more.addEventListener("click", () => modelsSection.scrollIntoView());
   return [
     h("h2", {}, t("Download a speech model")),
-    h("p", {}, rows.length > 1 ? t("Runs offline on this computer. Pick one:") : t("Runs offline on this computer.")),
+    h("p", {}, t("Runs offline on this computer.")),
     h("div", { className: "welcome-models" }, ...rows),
     ...missing,
+    h("p", {}, more),
   ];
 }
 
@@ -2240,9 +2293,9 @@ function updateWelcomeDownload() {
   if (!welcomeDl) return;
   for (const [id, el] of welcomeDl) {
     const m = modelsById.get(id);
-    const info = WELCOME_MODELS[id];
+    const info = WELCOME_MODELS[id] || {};
     const pct = m.size ? Math.floor((m.done / m.size) * 100) : 0;
-    let status = `${fmtBytes(m.size)} · ${t(info.note)}`;
+    let status = fmtBytes(m.size) + (info.note ? ` · ${t(info.note)}` : "");
     let action = "download";
     let label = t("Download");
     if (m.state === "downloading") {
@@ -2250,7 +2303,7 @@ function updateWelcomeDownload() {
       action = "cancel";
       label = t("Cancel");
     } else if (m.state === "error") {
-      status = t("Failed: {error}", { error: m.error });
+      status = t("Failed: {error}", { error: downloadError(m) });
       label = t("Retry");
     } else if (m.state === "ready") {
       status = t("{size} · Downloaded", { size: fmtBytes(m.size) });
@@ -2271,6 +2324,85 @@ function updateWelcomeDownload() {
 }
 
 // Two lines: the speech-to-text backend, then translation and languages.
+// Local translation is on (the default without an API key) but would translate
+// nothing: the pair's models aren't there or don't exist, or with Auto-detect
+// there is none into the target language.
+function translationMissing() {
+  if (translateBackendSel.value !== "local" || !mtRoute) return false;
+  if (!mtRoute.models || mtModelsMissing()) return true;
+  return mtRoute.source === "auto" && !mtModels?.some((m) => m.to === mtRoute.target && m.state === "ready");
+}
+// A translation service that has its key, while local translation is picked.
+function llmBackend() {
+  return [...translateBackendSel.options].find((o) => o.dataset.context === "1");
+}
+function pickTranslation(id) {
+  translateBackendSel.value = id;
+  translateBackendSel.dispatchEvent(new Event("change"));
+}
+
+let welcomeMt = null;  // the offline row's elements while the card is up
+function welcomeTranslate() {
+  const llm = llmBackend();
+  const llmBtn = h("button", { type: "button" }, llm ? t("Use {label}", { label: llm.textContent }) : t("Set up"));
+  llmBtn.addEventListener("click", () => (llm ? pickTranslation(llm.value) : openSettings("services")));
+  const select = h("select", {}, h("option", { value: "", disabled: true }, t("Spoken language…")),
+    ...[...sourceLangSel.options].filter((o) => o.value !== "auto").map((o) => h("option", { value: o.value }, o.textContent)));
+  select.setAttribute("aria-label", t("Spoken language…"));
+  select.addEventListener("change", () => {
+    sourceLangSel.value = select.value;
+    sourceLangSel.dispatchEvent(new Event("change"));
+  });
+  const status = h("span", { className: "model-status" });
+  const btn = h("button", { type: "button", className: "secondary" });
+  btn.addEventListener("click", () => {
+    const busy = (mtRoute?.models || []).filter((m) => m.state === "downloading");
+    if (busy.length) for (const m of busy) modelAction(m.id, "cancel");
+    else mtHintBtn.click();
+  });
+  const fill = h("div");
+  const bar = h("div", { className: "model-bar" }, fill);
+  welcomeMt = { select, status, btn, bar, fill };
+  const none = h("button", { type: "button", className: "link" }, t("Show the transcript only"));
+  none.addEventListener("click", () => pickTranslation("none"));
+  return [
+    h("h2", {}, t("Choose a translation")),
+    h("div", { className: "welcome-models" },
+      h("div", { className: "model-item" },
+        h("span", { className: "model-name" }, t("AI model"), h("span", { className: "tag" }, t("recommended"))),
+        h("span", { className: "model-status" }, t("More accurate: follows the context, your scene summary and glossary. Needs an API key, billed by the service. The recognized text is sent to it.")),
+        llmBtn),
+      h("div", { className: "model-item welcome-mt" },
+        h("span", { className: "model-name" }, t("Offline")), status,
+        h("div", { className: "model-btns" }, select, btn), bar)),
+    h("p", {}, none),
+  ];
+}
+function updateWelcomeTranslate() {
+  if (!welcomeMt) return;
+  const { select, status, btn, bar, fill } = welcomeMt;
+  const src = currentSourceLang();
+  select.value = [...select.options].some((o) => o.value === src) ? src : "";
+  const missing = (mtRoute.models || []).filter((m) => m.state !== "ready");
+  const size = missing.reduce((n, m) => n + m.size, 0);
+  const done = missing.reduce((n, m) => n + m.done, 0);
+  const failed = missing.find((m) => m.state === "error");
+  const busy = missing.some((m) => m.state === "downloading");
+  const none = !mtRoute.models && mtRoute.source !== "auto";
+  status.textContent = none ? t("No local models for {src} → {tgt}.", { src: select.selectedOptions[0]?.textContent || src, tgt: currentTargetLang() })
+    : busy ? t("Downloading {pct}% of {size}…", { pct: Math.floor((done / size) * 100), size: fmtBytes(size) })
+    : failed ? t("Download failed: {error}", { error: downloadError(failed) })
+    : t("Free, nothing leaves this computer. Less accurate: translates each sentence on its own.");
+  status.classList.toggle("err", Boolean(failed) && !busy);
+  bar.hidden = !busy;
+  fill.style.width = `${size ? (done / size) * 100 : 0}%`;
+  select.disabled = busy;
+  btn.disabled = !missing.length;
+  btn.textContent = busy ? t("Cancel") : failed ? t("Retry") : missing.length ? t("Download · {size}", { size: fmtBytes(size) }) : t("Download");
+}
+// A key added to .env shows up when coming back to the page.
+window.addEventListener("focus", () => { if (welcomeMt && !welcomeEl.hidden) loadBackends(); });
+
 function welcomeSummary() {
   const asr = asrBackendSel.selectedOptions[0]?.textContent || "";
   const tr = translateBackendSel.selectedOptions[0]?.textContent || "";
@@ -2294,8 +2426,8 @@ function welcomeReady(summary) {
           { mic: h("b", {}, t("Mic")), tab: h("b", {}, t("Tab")) })),
       h("li", {}, ...tNodes("Press {start}.", { start: h("b", {}, t("Start")) })),
     ),
-    translateBackendSel.value === "none" ? "" : h("p", {},
-      ...tNodes("For better translations, add the topic and key names in {link}.",
+    translateBackendSel.selectedOptions[0]?.dataset.context !== "1" ? "" : h("p", {},
+      ...tNodes("For better translations, fill in the scene summary and glossary in {link}.",
         { link: settingsLink(t("Settings → Session"), "session") })),
     h("p", { className: "muted" }, summary[0], h("br"), summary[1]),
   ];

@@ -710,6 +710,10 @@ export class Pipeline {
           const line = errPending.slice(0, nl).trim();
           errPending = errPending.slice(nl + 1);
           if (line) log.info(`${label}: ${line}`);
+          // From one to the other nothing is transcribed yet (seconds for a
+          // large model on a GPU): the page says so instead of "listening".
+          if (line.startsWith("Loading model from")) void this.safeSendJson({ type: "asr_session", state: "loading" });
+          else if (line.startsWith("Model loaded")) void this.safeSendJson({ type: "asr_session", state: "loaded" });
         }
       });
     }

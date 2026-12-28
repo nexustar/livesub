@@ -1094,6 +1094,17 @@ body.welcome-shown #caption-stack { display: none; }
   gap: 8px;
 }
 .welcome-models + p { margin-top: 12px; }
+.welcome-card select {
+  max-width: 150px;
+  padding: 5px 8px;
+  border: 1px solid #333;
+  border-radius: 6px;
+  background: #1a1a1a;
+  color: #ddd;
+  font: inherit;
+  font-size: 12px;
+}
+.welcome-card select:disabled { color: #777; }
 .welcome-card .model-bar[hidden] { display: none; }
 .welcome-card .model-status.err { color: #ef4444; }
 .welcome-card .tag {
@@ -1167,6 +1178,8 @@ body.welcome-shown #caption-stack { display: none; }
   .settings-form { padding: 4px 14px 16px; }
   .settings-tab { grid-template-columns: minmax(0, 1fr); }
   .settings-tab .row.span2 { grid-column: 1; }
+  .welcome-mt { grid-template-areas: "name name" "status status" "btn btn" "bar bar"; }
+  .welcome-mt .model-btns { margin-top: 6px; }
   #controls .badge { font-size: 10px; padding: 2px 5px; }
 }
 

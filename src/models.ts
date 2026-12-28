@@ -74,6 +74,21 @@ interface Job {
 }
 const jobs = new Map<string, Job>();
 const lastError = new Map<string, string>();
+// Of those, the ones the page explains itself: the server can't be reached, or
+// the connection broke off. host: who was asked.
+type NetError = { kind: "connect" | "interrupted"; host: string };
+const lastNetError = new Map<string, NetError>();
+
+// fetch() only says "fetch failed" or "terminated"; the reason is in the cause.
+function netError(e: unknown, url: string): (NetError & { detail: string }) | null {
+  if (!(e instanceof TypeError) || !/^(fetch failed|terminated)$/.test(e.message)) return null;
+  const cause = e.cause as { code?: unknown; message?: unknown } | undefined;
+  return {
+    kind: e.message === "terminated" ? "interrupted" : "connect",
+    host: new URL(url).host,
+    detail: [e.message, cause?.code, cause?.message].filter(Boolean).join(": "),
+  };
+}
 
 function fileSize(p: string): number {
   try {
@@ -98,14 +113,14 @@ function bytesOnDisk(d: Download): number {
 
 export type ModelState = "absent" | "downloading" | "ready" | "error" | "missing";
 
-function managedState(d: Download): { state: ModelState; done: number; error?: string } {
+function managedState(d: Download): { state: ModelState; done: number; error?: string; net_error?: NetError } {
   const job = jobs.get(d.id);
   let state: ModelState;
   if (job) state = "downloading";
   else if (d.ready()) state = "ready";
   else if (lastError.has(d.id)) state = "error";
   else state = "absent";
-  return { state, done: job ? job.done : bytesOnDisk(d), error: lastError.get(d.id) };
+  return { state, done: job ? job.done : bytesOnDisk(d), error: lastError.get(d.id), net_error: lastNetError.get(d.id) };
 }
 
 // A model from an earlier livesub that is still in use: ready, at the size it
@@ -118,7 +133,7 @@ function legacyEntry(m: QwenModel, d: Download) {
   const job = jobs.get(d.id);
   const error = lastError.get(d.id);
   const state: ModelState = job ? "downloading" : error ? "error" : "absent";
-  const update = { state, size: totalSize(d), done: job ? job.done : bytesOnDisk(d), error };
+  const update = { state, size: totalSize(d), done: job ? job.done : bytesOnDisk(d), error, net_error: lastNetError.get(d.id) };
   return { size, state: "ready" as ModelState, done: size, ...(old.update || job ? { update } : {}) };
 }
 
@@ -275,8 +290,11 @@ export function startDownload(id: string): string | null {
       if (job.abort.signal.aborted) {
         log.info(`model download cancelled: ${d.id}`);
       } else {
-        const msg = e instanceof Error ? e.message : String(e);
+        const net = netError(e, d.files[0].url);
+        const msg = net?.detail ?? (e instanceof Error ? e.message : String(e));
         lastError.set(id, msg);
+        if (net) lastNetError.set(id, { kind: net.kind, host: net.host });
+        else lastNetError.delete(id);
         log.error(`model download failed: ${d.id}: ${msg}`);
       }
     } finally {
