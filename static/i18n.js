@@ -122,6 +122,9 @@ const LOCALES = {
     "Ready": "就绪",
     "Ready · a smaller version is available ({size}); updating deletes the old files once it is downloaded":
       "就绪 · 有更小的新版（{size}），下载完成后会删除旧文件",
+    "Ready · preparing the GPU…": "就绪 · 正在准备 GPU…",
+    "preparing the GPU for this model, once only (about half a minute); captions will catch up…":
+      "首次使用，正在为这个模型准备 GPU（约半分钟），之后字幕会补上…",
     "Ready · updating {pct}% · {done} / {size}": "就绪 · 正在更新 {pct}% · {done} / {size}",
     "Ready · update paused at {pct}%": "就绪 · 更新已暂停，{pct}%",
     "Ready · update failed: {error}": "就绪 · 更新失败：{error}",

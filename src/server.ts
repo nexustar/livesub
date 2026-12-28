@@ -20,8 +20,11 @@ import {
   QWEN_CHUNK_SEC_MAX,
   QWEN_CHUNK_SEC_MIN,
   STATIC_DIR,
+  qwenDefaultDevice,
   qwenDevices,
+  qwenModel,
   warmupQwenGpus,
+  warmupQwenModel,
   isLoopbackHost,
   MIRROR_DEFAULTS,
   applySettings,
@@ -157,7 +160,7 @@ async function handleHints(req: IncomingMessage, res: ServerResponse): Promise<v
 
 // ---------- /api/models ----------
 
-// POST /api/models/:id/download|cancel, DELETE /api/models/:id. POSTs must
+// POST /api/models/:id/download|cancel|warmup, DELETE /api/models/:id. POSTs must
 // carry a JSON content type: that forces a CORS preflight, so another site
 // open in the browser can't start a multi-GB download on this server.
 function handleModel(req: IncomingMessage, res: ServerResponse, id: string, action: string | undefined): void {
@@ -169,7 +172,13 @@ function handleModel(req: IncomingMessage, res: ServerResponse, id: string, acti
       sendJson(res, 415, { error: "expected application/json" });
       return;
     }
-    if (action === "download") err = startDownload(id);
+    if (action === "warmup") {
+      // A GPU was picked for the model: ?device=
+      const q = qwenModel(id);
+      const device = qwenDevices().find((d) => d.name === new URL(req.url ?? "", "http://x").searchParams.get("device"));
+      if (q && device) void warmupQwenModel(q, device.name);
+      err = q && device ? null : "unknown model or device";
+    } else if (action === "download") err = startDownload(id);
     else {
       cancelDownload(id);
       err = null;
@@ -305,7 +314,7 @@ const httpServer = createServer((req, res) => {
     sendJson(res, 200, mtRouteInfo(q.get("source") ?? "", q.get("target") ?? ""));
     return;
   }
-  const modelRoute = /^\/api\/models\/([\w-]+)(?:\/(download|cancel))?$/.exec(path);
+  const modelRoute = /^\/api\/models\/([\w-]+)(?:\/(download|cancel|warmup))?$/.exec(path);
   if (modelRoute) {
     handleModel(req, res, modelRoute[1], modelRoute[2]);
     return;
@@ -458,9 +467,11 @@ function startSession(ws: WebSocket, firstData: Buffer, preConfigAudio: Buffer[]
 
   const chunk = Number(cfg.qwen_chunk_sec);
   const qwenChunkSec = Number.isFinite(chunk) && chunk >= QWEN_CHUNK_SEC_MIN && chunk <= QWEN_CHUNK_SEC_MAX ? chunk : QWEN_CHUNK_SEC_DEFAULT;
-  // A device the binary listed; anything else (gone since, or stale) is cpu.
-  const wantDevice = String(cfg.qwen_device ?? "cpu");
-  const qwenDevice = qwenDevices().find((d) => d.name.toLowerCase() === wantDevice.toLowerCase())?.name ?? "cpu";
+  // A device the binary listed; anything else (none picked, or gone since) is
+  // the model's default one.
+  const wantDevice = String(cfg.qwen_device ?? "").toLowerCase();
+  const localModel = qwenModel(asrBackend);
+  const qwenDevice = qwenDevices().find((d) => d.name.toLowerCase() === wantDevice)?.name ?? (localModel ? qwenDefaultDevice(localModel) : "cpu");
 
   const pipeline = new Pipeline({ clientWs: ws, gemini, targetLang, sourceLang, scene, glossary, asrBackend, translateBackend, qwenChunkSec, qwenDevice, config: rc });
 

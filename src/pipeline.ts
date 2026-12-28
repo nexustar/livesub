@@ -58,6 +58,7 @@ import {
   qwenModelReady,
   resolveBin,
   warmupQwenGpus,
+  warmupQwenModel,
   resolveRel,
   which,
   resolveConfig,
@@ -632,6 +633,16 @@ export class Pipeline {
     // GPU shaders rather than do it a second time alongside it.
     if (this.qwenDevice !== "cpu") {
       await Promise.race([warmupQwenGpus(), new Promise((r) => setTimeout(r, 30000))]);
+    }
+    // The model's first time on this GPU (Vulkan): the audio waits in the queue,
+    // and the page says why there are no captions yet.
+    const warmup = warmupQwenModel(model, this.qwenDevice);
+    if (warmup) {
+      await this.safeSendJson({ type: "asr_session", state: "preparing" });
+      let done = false;
+      void warmup.then(() => { done = true; });
+      while (!done && !this.stopRequested) await Promise.race([warmup, sleep(500)]);
+      if (this.stopRequested) return;
     }
 
     const cmd = withLineBuffering(qwenCmd);

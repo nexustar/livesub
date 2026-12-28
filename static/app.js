@@ -223,6 +223,7 @@ const asrModelHintText = asrModelHintEl.querySelector("span");
 const asrModelHintBtn = asrModelHintEl.querySelector("button");
 
 const MODEL_MISSING_STATUS = "download the speech-to-text model first";
+const PREPARING_STATUS = "preparing the GPU for this model, once only (about half a minute); captions will catch up…";
 
 function asrModelMissing() {
   return asrBackendSel.selectedOptions[0]?.dataset.ready === "0";
@@ -273,10 +274,10 @@ function fmtBytes(n) {
   return n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.round(n / 1e6)} MB`;
 }
 
-async function modelAction(id, action) {
+async function modelAction(id, action, query = "") {
   const res = action === "delete"
     ? await fetch(`api/models/${id}`, { method: "DELETE" })
-    : await fetch(`api/models/${id}/${action}`, {
+    : await fetch(`api/models/${id}/${action}${query}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: "{}",
@@ -346,7 +347,11 @@ function modelEl(m) {
   // GPU is not always faster (a busy or weak one) and can run out of memory.
   const device = document.createElement("select");
   device.className = "model-device";
-  device.addEventListener("change", () => localStorage.setItem(LS_QWEN_DEVICE + m.id, device.value));
+  device.addEventListener("change", () => {
+    localStorage.setItem(LS_QWEN_DEVICE + m.id, device.value);
+    // A GPU may need preparing for the model; the server knows.
+    if (device.value !== "cpu") modelAction(m.id, "warmup", `?device=${encodeURIComponent(device.value)}`);
+  });
   chunk.append(ends[0], chunkInput, ends[1], chunkValue, device);
   applyI18n(chunk);
   item.append(name, status, btns, bar, chunk);
@@ -401,6 +406,11 @@ async function loadModels() {
       case "ready":
         status = m.managed ? t("Ready") : t("Ready — from {env}", { env: m.env });
         action = m.managed ? "delete" : "";
+        if (m.warming) {  // a session started meanwhile waits for it
+          busy = true;
+          action = "";
+          status = t("Ready · preparing the GPU…");
+        }
         if (!m.update) break;
         if (dl.state === "downloading") {
           busy = true;
@@ -654,7 +664,7 @@ function qwenChunkSec(modelId) {
 }
 
 function qwenDevice(modelId) {
-  return localStorage.getItem(LS_QWEN_DEVICE + modelId) || "cpu";
+  return localStorage.getItem(LS_QWEN_DEVICE + modelId) || "";  // none picked: the server's default
 }
 
 // Rebuilt only when the device list changes, so an open dropdown survives the
@@ -674,7 +684,7 @@ function fillDevices(select, devices, m) {
     }));
   }
   const want = qwenDevice(m.id);
-  select.value = devices.some((d) => d.name === want) ? want : "cpu";
+  select.value = devices.some((d) => d.name === want) ? want : m.device;
   select.hidden = devices.length < 2;
   select.setAttribute("aria-label", t("{label}: device", { label: m.label }));
 }
@@ -1482,7 +1492,9 @@ function connect() {
         }
         break;
       case "asr_session": {
-        // asr_session events: {state: "open"|"reset"|"go_away"}.
+        // asr_session events: {state: "preparing"|"open"|"reset"|"go_away"}.
+        if (msg.state === "preparing") setStatus(PREPARING_STATUS);
+        else if (statusMsg[0] === PREPARING_STATUS) setStatus("listening");
         // Status bar stays at "listening" — the per-turn counter was
         // diagnostic noise for normal users (Gemini Live increments it
         // every sentence). The debug badge still reflects the count.

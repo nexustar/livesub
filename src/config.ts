@@ -6,7 +6,7 @@
 // ROOT and PKG_DIR below.
 
 import { execFile, execFileSync } from "node:child_process";
-import { accessSync, constants as fsConstants, existsSync, readFileSync, statSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
@@ -638,20 +638,32 @@ export interface QwenDevice {
   name: string;
   description: string;
   type: string;
+  // quickasr's own default: the GPU on Apple silicon, the CPU elsewhere.
+  default: boolean;
+  // Of its GPUs, the one it would use.
+  gpuDefault: boolean;
+  totalMib: number;
 }
 let qwenDeviceList: QwenDevice[] | null = null;
 export function qwenDevices(): QwenDevice[] {
   if (qwenDeviceList) return qwenDeviceList;
-  qwenDeviceList = [{ name: "cpu", description: "CPU", type: "cpu" }];
+  qwenDeviceList = [{ name: "cpu", description: "CPU", type: "cpu", default: true, gpuDefault: false, totalMib: 0 }];
   try {
     const out = execFileSync(resolveBin(QWEN_BIN), ["--list-devices", "json"], {
       encoding: "utf8",
       timeout: 15000,
       stdio: ["ignore", "pipe", "ignore"],
     });
-    const list = JSON.parse(out) as QwenDevice[];
+    const list = JSON.parse(out) as Array<Record<string, unknown>>;
     if (Array.isArray(list) && list.some((d) => d.name === "cpu")) {
-      qwenDeviceList = list.map((d) => ({ name: String(d.name), description: String(d.description), type: String(d.type) }));
+      qwenDeviceList = list.map((d) => ({
+        name: String(d.name),
+        description: String(d.description),
+        type: String(d.type),
+        default: d.default === true,
+        gpuDefault: d.gpu_default === true,
+        totalMib: Number(d.total_mib) || 0,
+      }));
     }
   } catch {
     // cpu only
@@ -659,11 +671,26 @@ export function qwenDevices(): QwenDevice[] {
   return qwenDeviceList;
 }
 
+// GPU memory a large model needs to be put on a GPU by default: they take 2.4
+// to 2.8 GB; cards sold as 4 GB may report a little less.
+const LARGE_MODEL_GPU_MIB = 3584;
+
+// Where a model runs until the user picks a device: quickasr's default, but the
+// large models, which many CPUs barely keep up with, on a discrete GPU that
+// holds them.
+export function qwenDefaultDevice(m: QwenModel): string {
+  const devices = qwenDevices();
+  const own = devices.find((d) => d.default) ?? devices[0];
+  if (own.type !== "cpu" || !m.large) return own.name;
+  const gpus = devices.filter((d) => d.type === "gpu" && d.totalMib >= LARGE_MODEL_GPU_MIB);
+  return (gpus.find((d) => d.gpuDefault) ?? gpus[0] ?? own).name;
+}
+
 // macOS compiles a GPU's shaders when quickasr first starts it after an update
 // (or after the system dropped its cache). `--warmup` does that without loading
 // a model (~35 MB, under a second), here once at startup in the background, for
-// every GPU listed; a binary without --warmup just exits. Vulkan compiles each
-// pipeline on first use instead, which this would not reach: skipped.
+// every GPU listed; a binary without --warmup just exits. Vulkan's depend on the
+// model: warmupQwenModel.
 let qwenWarmup: Promise<void> | null = null;
 export function warmupQwenGpus(): Promise<void> {
   if (process.platform !== "darwin") return Promise.resolve();
@@ -682,6 +709,75 @@ export function warmupQwenGpus(): Promise<void> {
     })();
   }
   return qwenWarmup;
+}
+
+// Windows and Linux: compiles the Vulkan shaders a model needs on a GPU, about
+// half a minute in which a session would show no captions. Done once per model,
+// GPU and quickasr version, noted in DATA_DIR as quickasr keeps the result on
+// disk and even a repeat loads the whole model. Run after a download, when a
+// GPU is picked, and by a session that finds it missing. A driver update may
+// undo it unnoticed; the next session then stalls once.
+const qwenModelWarmups = new Map<string, Promise<void>>(); // running, by "id device"
+const qwenWarmupFailed = new Set<string>(); // not tried again until a restart
+let qwenVersion: string | null = null;
+function qwenWarmupKey(m: QwenModel, device: string): string {
+  if (qwenVersion === null) {
+    try {
+      qwenVersion = execFileSync(resolveBin(QWEN_BIN), ["--version"], { encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+    } catch {
+      qwenVersion = "";
+    }
+  }
+  const gpu = qwenDevices().find((d) => d.name === device)?.description ?? device;
+  return [qwenVersion, gpu, qwenModelDir(m)].join(" | ");
+}
+const qwenWarmupFile = () => join(DATA_DIR, "gpu-prepared.json");
+function qwenWarmupsDone(): string[] {
+  // quickasr's cache was cleared
+  if (!existsSync(join(dirname(QWEN_MODELS_DIR), "shaders"))) return [];
+  try {
+    const list: unknown = JSON.parse(readFileSync(qwenWarmupFile(), "utf8"));
+    return Array.isArray(list) ? list.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+// The warmup of a model on a device, started if needed; null when there is
+// nothing to wait for.
+export function warmupQwenModel(m: QwenModel, device = qwenDefaultDevice(m)): Promise<void> | null {
+  if (process.platform === "darwin" || device === "cpu" || !qwenModelReady(m)) return null;
+  const job = `${m.id} ${device}`;
+  const running = qwenModelWarmups.get(job);
+  if (running) return running;
+  const key = qwenWarmupKey(m, device);
+  if (qwenWarmupFailed.has(job) || qwenWarmupsDone().includes(key)) return null;
+  const t0 = Date.now();
+  log.info(`quickasr: preparing ${device} for ${m.id}`);
+  const done = new Promise<void>((resolve) => {
+    execFile(resolveBin(QWEN_BIN), ["--device", device, "-d", qwenModelDir(m), "--warmup"], { timeout: 180000 }, (err) => {
+      const s = ((Date.now() - t0) / 1000).toFixed(1);
+      if (err) {
+        qwenWarmupFailed.add(job);
+        log.warning(`quickasr: preparing ${device} for ${m.id} failed after ${s} s: ${err.message.trim()}`);
+      } else {
+        log.info(`quickasr: ${device} ready for ${m.id} in ${s} s`);
+        try {
+          mkdirSync(DATA_DIR, { recursive: true });
+          writeFileSync(qwenWarmupFile(), JSON.stringify([...new Set([...qwenWarmupsDone(), key])], null, 1));
+        } catch (e) {
+          log.warning(`could not write ${qwenWarmupFile()}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
+      qwenModelWarmups.delete(job);
+      resolve();
+    });
+  });
+  qwenModelWarmups.set(job, done);
+  return done;
+}
+export function qwenModelWarming(id: string): boolean {
+  return [...qwenModelWarmups.keys()].some((k) => k.startsWith(`${id} `));
 }
 
 // voxtral.c — local C inference of Mistral Voxtral Realtime 4B.
@@ -705,6 +801,8 @@ export interface QwenModelFile {
 }
 export interface QwenModel {
   id: "qwen-small" | "qwen-large" | "cohere-small" | "cohere-large";
+  // On the GPU by default where a discrete one holds it (qwenDefaultDevice)
+  large?: boolean;
   label: string;
   // In the ASR dropdown
   backendLabel: string;
@@ -752,6 +850,7 @@ export const QWEN_MODELS: QwenModel[] = [
   },
   {
     id: "qwen-large",
+    large: true,
     label: "Qwen3-ASR 1.7B",
     backendLabel: "Qwen (large, local)",
     repo: "quickasr/Qwen3-ASR-1.7B-GGUF",
@@ -790,6 +889,7 @@ export const QWEN_MODELS: QwenModel[] = [
   },
   {
     id: "cohere-large",
+    large: true,
     label: "Cohere Transcribe 2 (2B)",
     backendLabel: "Cohere (large, local)",
     repo: "quickasr/cohere-transcribe-2.0-GGUF",

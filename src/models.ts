@@ -13,7 +13,7 @@ import { PassThrough, Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createZstdDecompress } from "node:zlib";
 
-import { DATA_DIR, QWEN_MODELS, QWEN_MODELS_DIR, qwenDevices, qwenLegacyDirs, qwenLegacyInUse, qwenManagedDir, qwenModel, qwenModelDir, qwenModelReady, qwenUnavailable, resolveConfig, type QwenModel } from "./config.js";
+import { DATA_DIR, QWEN_MODELS, QWEN_MODELS_DIR, qwenDefaultDevice, qwenDevices, qwenLegacyDirs, qwenLegacyInUse, qwenManagedDir, qwenModel, qwenModelDir, qwenModelReady, qwenModelWarming, qwenUnavailable, resolveConfig, warmupQwenModel, type QwenModel } from "./config.js";
 import { mtModelById, mtModelDir, mtModelId, mtModelReady, mtRoute } from "./mt.js";
 import { MT_MODELS, MT_RECORDS_URL, type MtModel } from "./mt-models.js";
 import { log } from "./util.js";
@@ -138,7 +138,14 @@ export function listModels() {
     // What the per-model device picker offers.
     devices: unavailable ? [] : qwenDevices(),
     models: QWEN_MODELS.map((m) => {
-      const base = { id: m.id, label: m.label, size: totalSize(m), dir: qwenModelDir(m) };
+      const base = {
+        id: m.id,
+        label: m.label,
+        size: totalSize(m),
+        dir: qwenModelDir(m),
+        device: unavailable ? "cpu" : qwenDefaultDevice(m),
+        warming: qwenModelWarming(m.id),
+      };
       if (m.envDir) {
         const state: ModelState = qwenModelReady(m) ? "ready" : "missing";
         return { ...base, managed: false, env: m.envName, state, done: 0 };
@@ -242,6 +249,7 @@ export function startDownload(id: string): string | null {
       for (const f of d.files) await downloadFile(d, f, job);
       log.info(`model download finished: ${d.id}`);
       if (q && updating) removeLegacy(q);
+      if (q) void warmupQwenModel(q);
     } catch (e) {
       if (job.abort.signal.aborted) {
         log.info(`model download cancelled: ${d.id}`);
@@ -372,6 +380,7 @@ export function deleteModel(id: string): string | null {
     return q?.envDir ? `${q.envName} is set; that model dir is managed outside livesub` : `unknown model ${JSON.stringify(id)}`;
   }
   if (jobs.has(id)) return "download in progress; cancel it first";
+  if (qwenModelWarming(id)) return "the GPU is being prepared for this model; try again in a moment";
   const q = qwenModel(id);
   if (q) {
     // quickasr's directory: only the model's own files.
