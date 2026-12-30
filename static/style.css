@@ -742,18 +742,14 @@ body.settings-open #history { display: none; }
 }
 .toggle-title { color: #ddd; }
 
-/* ───────── Caption stack (current + prev) ───────── */
+/* ───────── Caption stack ───────── */
 
-/* Two zones, same size, stacked at the bottom of the viewport. Prev =
-   just-finalized (dim, no badge) on top; Current = LIVE (blue tint + LIVE
-   badge) at the very bottom. When a sentence finalizes, prev gets the new
-   content with a slide-up-from-below animation, looking like the LIVE
-   card "scrolled up" into the prev slot. */
+/* The last three sentences in rows of the same size at the bottom of the
+   viewport, the newest (LIVE: blue tint and badge) at the very bottom. */
 #caption-stack {
   flex: 0 0 auto;
   display: flex;
   flex-direction: column;
-  overflow: hidden;   /* clip prev's translateY(100%) start state during animation */
   margin-top: auto;
   /* Home indicator (iPhone) sits at the bottom and can overlap the LIVE
      caption when running as a fullscreen PWA. Push the stack up by that
@@ -766,7 +762,7 @@ body.settings-open #history { display: none; }
   position: relative;
 }
 
-/* CURRENT (LIVE) zone */
+/* The newest sentence. */
 .caption-zone.live {
   background: linear-gradient(180deg, #0e1422 0%, #0c111c 100%);
   border-bottom: 1px solid #1a1a1a;
@@ -784,38 +780,14 @@ body.settings-open #history { display: none; }
   opacity: 0.7;
 }
 
-/* PREV zone — same size as current but dim and no LIVE badge. */
-.caption-zone.prev {
+/* The ones before it: dimmed once their translation is final. */
+.caption-zone.past {
   background: #0a0d12;
   border-bottom: 1px solid #1a1a1a;
 }
-.caption-zone.prev .translation {
-  color: #d8d8d8;   /* a touch dimmer than live's pure white */
-}
+.caption-zone.past.done .translation:not(.revised, .revised-faded) { color: #bfc3ca; }
 
 .caption-zone[hidden] { display: none; }
-
-/* The slide-in: prev starts visually at current's position (translateY 100%
-   of its own height — i.e., one slot below, where the LIVE card sits) and
-   settles up into its slot, while morphing from the live blue gradient to
-   the dim prev background. Looks like a card sliding up from below. */
-.caption-zone.prev.entering {
-  /* z-index lifts prev above current during slide-in: prev starts at
-     translateY(100%) which lands it at current's position, and without
-     z-index current (next sibling, naturally on top) would obscure it. */
-  z-index: 2;
-  animation: prev-shift-in 350ms cubic-bezier(0.2, 0.6, 0.2, 1);
-}
-@keyframes prev-shift-in {
-  from {
-    transform: translateY(100%);
-    background: linear-gradient(180deg, #0e1422 0%, #0c111c 100%);
-  }
-  to {
-    transform: translateY(0);
-    background: #0a0d12;
-  }
-}
 
 .line { line-height: 1.4; word-wrap: break-word; }
 
@@ -825,14 +797,6 @@ body.settings-open #history { display: none; }
   margin-bottom: 6px;
   min-height: 1.4em;
 }
-
-.latest {
-  margin: 8px 0 0;
-  padding-top: 6px;
-  border-top: 1px dashed #1f2937;
-  opacity: 0.85;
-}
-.latest[hidden] { display: none; }
 
 .translation {
   font-size: 28px;
@@ -1005,10 +969,8 @@ body.overlay.click-through .overlay-close { display: none; }
 
 /* prev_revised highlight — when paired-translation revises a sentence,
    we briefly tint its translation so the user notices the change. The
-   target may be in the dedicated PREV zone (most common) or in the
-   history list (if it's already been pushed out of prev). Same look in
-   both, just selected via different elements in JS. */
-.caption-zone.prev .translation.revised,
+   target is on a caption row or, if older, in the history list. */
+.caption-zone .translation.revised,
 .history-item .dst.revised {
   background-color: rgba(37, 99, 235, 0.55);
   color: #fff;
@@ -1018,7 +980,7 @@ body.overlay.click-through .overlay-close { display: none; }
   margin: 0 -4px;
   transition: none;
 }
-.caption-zone.prev .translation.revised-faded,
+.caption-zone .translation.revised-faded,
 .history-item .dst.revised-faded {
   background-color: rgba(37, 99, 235, 0.18);
   color: #fff;
@@ -1135,10 +1097,10 @@ body.welcome-shown #caption-stack { display: none; }
    rows. Per-mode thresholds: Large mode's bigger captions eat more, so
    it needs more total height before history is worth showing. */
 @media (max-height: 350px) {
-  #history { display: none; }
+  #history, .caption-zone:first-child { display: none; }
 }
 @media (max-height: 450px) {
-  body.font-large #history { display: none; }
+  body.font-large #history, body.font-large .caption-zone:first-child { display: none; }
 }
 
 /* ───────── Subtitle mode (≤200px height): extreme override ───────── */

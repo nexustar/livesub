@@ -269,15 +269,19 @@
     <div class="welcome-card"></div>
   </div>
 
+  <!-- The last three sentences, the newest always at the bottom (render). -->
   <div id="caption-stack">
-    <div id="caption-prev" class="caption-zone prev" hidden>
-      <div id="prev-transcript" class="line transcript"></div>
-      <div id="prev-translation" class="line translation"></div>
+    <div class="caption-zone past" hidden>
+      <div class="line transcript"></div>
+      <div class="line translation"></div>
     </div>
-    <div id="caption-current" class="caption-zone live">
-      <div id="transcript" class="line transcript"></div>
-      <div id="translation" class="line translation"></div>
-      <div id="latest" class="line transcript latest" hidden></div>
+    <div class="caption-zone past" hidden>
+      <div class="line transcript"></div>
+      <div class="line translation"></div>
+    </div>
+    <div class="caption-zone live">
+      <div class="line transcript"></div>
+      <div class="line translation"></div>
     </div>
   </div>
   <!-- Takes the caption stack's place while it is in the pop-out window. -->

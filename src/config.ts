@@ -521,9 +521,9 @@ export interface HintsBackend {
 export const DEFAULT_TARGET_LANG = "Chinese (Simplified)";
 export const HISTORY_PAIRS = 5;
 
-// Sentence-boundary fallbacks when no .!?。！？ shows up. Lengths are in CJK
-// characters, a letter counting half (prompts.ts textUnits):
-export const SENTENCE_MAX_CHARS = 50;
+// Caption line lengths in CJK characters, a letter counting half (lineEnd in
+// prompts.ts).
+export const CUT_LIMITS = { min: 8, soft: 24, max: 50 };
 export const SENTENCE_IDLE_FLUSH_SEC = 5.0;
 // Intra-sentence partial translation pacing (anthropic-/openai-SDK and local backends).
 // MIN_NEW_BYTES applies to token streams; a local ASR update is translated as it comes.
@@ -541,7 +541,8 @@ export const GEMINI_INTERIM_FLUSH_SEC = 1.5;
 // long after its source was cut (see onLiveTranslation; 2.5-3 s scored best
 // replaying recorded sessions, 1 s shifted 18% of sentences).
 export const LIVE_TR_WINDOW_SEC = 2.5;
-export const LIVE_TR_SENTENCE_MAX_CHARS = 150;
+// No clause cut: only a sentence end in the translation can match it.
+export const LIVE_TR_CUT_LIMITS = { min: 0, soft: Infinity, max: 150 };
 // Gemini Live Translate session handover on go_away (see
 // runOneLiveTranslateSession): move to the next session at the first chunk
 // quieter than QUIET_PEAK or FORCE later, and give the old one DRAIN.
@@ -910,13 +911,10 @@ export const QWEN_MODELS: QwenModel[] = [
 // LIVESUB_STATIC_DIR.
 export const STATIC_DIR = process.env.LIVESUB_STATIC_DIR || join(PKG_DIR, "static");
 
-// Hard punctuation: cut here whenever it appears (sentence terminators).
+// Hard punctuation: sentence terminators.
 export const SENTENCE_PUNCT = ".!?。！？\n";
-// Soft punctuation: cut here only when the buffer is already getting long.
+// Soft punctuation: clause ends.
 export const SENTENCE_PUNCT_SOFT = ",;、，；";
-// Once buffer reaches this length (CJK characters, a letter counting half),
-// allow soft-punct cuts.
-export const SOFT_CUT_THRESHOLD = 30;
 
 // ---------- availability helpers ----------
 

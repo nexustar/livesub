@@ -3,12 +3,9 @@ import { t, tNodes, applyI18n, setUiLang, savedUiLang, UI_LANGS } from "./i18n.j
 const toggleBtn = document.getElementById("toggle");
 const clearBtn = document.getElementById("clear");
 const statusEl = document.getElementById("status");
-const transcriptEl = document.getElementById("transcript");
-const translationEl = document.getElementById("translation");
-const latestEl = document.getElementById("latest");
-const prevCardEl = document.getElementById("caption-prev");
-const prevTranscriptEl = document.getElementById("prev-transcript");
-const prevTranslationEl = document.getElementById("prev-translation");
+// The caption rows, top to bottom.
+const captionRows = [...document.querySelectorAll("#caption-stack .caption-zone")]
+  .map((el) => ({ el, src: el.children[0], dst: el.children[1] }));
 const historyEl = document.getElementById("history");
 const settingsToggleBtn = document.getElementById("settings-toggle");
 const settingsPanel = document.getElementById("settings-panel");
@@ -869,17 +866,12 @@ let translationsDone = 0;
 let translationsPending = 0;
 let lastServerPeak = 0;
 
-// Sentence map: sid -> {sid, src, dst, srcDone, dstDone, archived}
+// sid -> sentence (getOrCreate).
 const sentences = new Map();
-// Which sid is currently shown in the PREV zone. Sentences live in three
-// places linearly: CURRENT zone (in-flight) → PREV zone (just finalized,
-// stable, animated slide-in) → HISTORY list (older). prev_revised events
-// target one of these.
-let prevSlotSid = null;
 
-// The pop-out's captions (see openPip): one card instead of the two zones,
+// The pop-out's captions (see openPip): one card instead of the rows,
 // the sentences in order with the newest at the bottom edge. New lines push
-// the text up and nothing ever moves down, which two cards whose heights
+// the text up and nothing ever moves down, which rows whose heights
 // follow their text can't do in a window that holds nothing else.
 const flowEl = document.createElement("div");
 flowEl.id = "caption-flow";
@@ -955,8 +947,8 @@ function getOrCreate(sid) {
   if (!s) {
     s = {
       sid, src: "", dst: "",
-      srcDone: false, dstDone: false, archived: false,
-      promoted: false,  // moved to PREV (in sid order, see promoteReady)
+      srcDone: false, dstDone: false,
+      revised: "",      // highlight of a revised translation (applyPrevRevision)
       currentRev: 0,    // latest revision known for this sentence's translation
       // Two-phase revision rendering: streaming chunks for the FIRST
       // revision go straight into `dst` so the user gets feedback as
@@ -973,45 +965,33 @@ function getOrCreate(sid) {
   return s;
 }
 
+// The recognizer took this line back.
+function dropSentence(sid) {
+  sentences.delete(sid);
+  flowItems.get(sid)?.remove();
+  flowItems.delete(sid);
+}
+
+// Newest sentence on the bottom row, older ones above, the rest in the history.
+// Rows move only when a sentence starts, not when one becomes final.
 function render() {
-  // CURRENT zone shows whatever sentence is "live" right now. With the
-  // prev zone broken out, current is the lowest sid that is unarchived
-  // AND not currently in the prev slot (so we don't render the same
-  // sentence in two zones). Falls back to the newest unarchived.
-  // Translations finish out of order, so a sentence can be done yet still
-  // wait here for an earlier one; anything not yet promoted counts as live.
-  let current = null;
-  let newestUnarchived = null;
-  for (const [, s] of sentences) {
-    if (s.archived) continue;
-    if (s.sid === prevSlotSid) continue;
-    if (!s.promoted) {
-      if (current === null || s.sid < current.sid) current = s;
-    }
-    if (newestUnarchived === null || s.sid > newestUnarchived.sid) newestUnarchived = s;
-  }
-  const display = current || newestUnarchived;
-  transcriptEl.textContent = display ? display.src : "";
-  translationEl.textContent = display ? display.dst : "";
-  // Sentences after the one shown are still waiting for their translation
-  // (or still being spoken); show their source so it is not held back
-  // behind the translation in progress.
-  let latest = "";
-  if (display) {
-    for (const [, s] of sentences) {
-      if (s.archived || s.sid === prevSlotSid || s.sid <= display.sid) continue;
-      if (!s.promoted) {
-        const next = s.src.trim();
-        // Space between sentences, except around CJK / full-width text.
-        const cjk = /[　-鿿＀-￯]/;
-        const sep = !latest || !next || cjk.test(latest.slice(-1)) || cjk.test(next[0]) ? "" : " ";
-        latest += sep + next;
-      }
-    }
-  }
-  latest = latest.trim();
-  latestEl.textContent = latest;
-  latestEl.hidden = latest === "";
+  const all = [...sentences.values()].filter((s) => s.src.trim()).sort((a, b) => a.sid - b.sid);
+  const older = Math.max(0, all.length - captionRows.length);
+  // No translation: show the text as it is spoken.
+  const plain = document.body.dataset.translateBackend === "none";
+  const first = captionRows.length - (all.length - older);
+  captionRows.forEach(({ el, src, dst }, i) => {
+    const s = all[older + i - first];
+    src.textContent = s ? s.src.trim() : "";
+    dst.textContent = s ? s.dst.trim() || (plain ? s.src.trim() : "") : "";
+    dst.className = `line translation ${s?.revised ?? ""}`;
+    el.classList.toggle("done", Boolean(s?.dstDone));
+    el.hidden = !s && el !== captionRows.at(-1).el;
+  });
+  // A row can come back from the history when a later line is taken back.
+  for (const s of all.slice(older)) historyItem(s.sid)?.remove();
+  for (const s of all.slice(0, older)) fileInHistory(s);
+  for (const s of all.slice(0, Math.max(0, older - 10))) if (s.dstDone && !s.revised) sentences.delete(s.sid);
   renderFlow();
 }
 
@@ -1062,7 +1042,8 @@ function renderFlow(animate = true) {
     const [srcEl, dstEl] = el.children;
     if (srcEl.textContent !== src) srcEl.textContent = src;
     if (dstEl.textContent !== dst) dstEl.textContent = dst;
-    el.classList.toggle("done", s.promoted);
+    el.classList.toggle("done", s.dstDone);
+    dstEl.className = `line translation ${s.revised}`;
   }
   const grown = flowListEl.offsetHeight - before;
   if (grown === 0) return;
@@ -1092,55 +1073,6 @@ function clearFlow() {
   flowFloor = -Infinity;
 }
 
-// Tint a revised translation for a moment so the change is noticed.
-function flashRevised(el) {
-  el.classList.add("revised");
-  setTimeout(() => {
-    el.classList.remove("revised");
-    el.classList.add("revised-faded");
-    setTimeout(() => el.classList.remove("revised-faded"), 4000);
-  }, 1500);
-}
-
-// Promote a finalized sentence into the PREV zone. The sentence currently
-// in PREV (if any) gets pushed to history (no animation — user said the
-// prev → history transition can be instant). PREV gets the new content
-// with a slide-up-from-below animation looking like the LIVE card (which
-// sits at the very bottom) scrolled up into the prev slot just above it.
-function promoteToPrev(s) {
-  if (prevSlotSid !== null && prevSlotSid !== s.sid) {
-    const oldPrev = sentences.get(prevSlotSid);
-    if (oldPrev) {
-      appendToHistory(oldPrev);
-      oldPrev.archived = true;
-    }
-  }
-  prevSlotSid = s.sid;
-  prevTranscriptEl.textContent = s.src.trim();
-  prevTranslationEl.textContent = s.dst.trim();
-  prevCardEl.dataset.sid = String(s.sid);
-  prevCardEl.hidden = false;
-  // Restart slide-in animation by toggling the class with a forced reflow.
-  prevCardEl.classList.remove("entering");
-  void prevCardEl.offsetWidth;
-  prevCardEl.classList.add("entering");
-}
-
-// Promote the oldest unpromoted sentences while they are finished. A later
-// sentence whose translation finished first waits for the earlier ones.
-function promoteReady() {
-  for (;;) {
-    let next = null;
-    for (const [, s] of sentences) {
-      if (s.archived || s.promoted) continue;
-      if (next === null || s.sid < next.sid) next = s;
-    }
-    if (!next || !next.srcDone || !next.dstDone) return;
-    next.promoted = true;
-    promoteToPrev(next);
-  }
-}
-
 // Follow the newest item unless the user scrolled up. Tracked from scrolling,
 // not measured on append: hidden history or a revised item would break it.
 let historyFollow = true;
@@ -1154,57 +1086,39 @@ function pinHistory() {
 // Shown again or resized.
 new ResizeObserver(pinHistory).observe(historyEl);
 
-function appendToHistory(s) {
-  const item = document.createElement("div");
-  item.className = "history-item";
-  item.dataset.sid = String(s.sid);
-  const srcDiv = document.createElement("div");
-  srcDiv.className = "src";
-  srcDiv.textContent = s.src.trim();
-  const dstDiv = document.createElement("div");
-  dstDiv.className = "dst";
-  dstDiv.textContent = s.dst.trim();
-  item.append(srcDiv, dstDiv);
-  // Append (not prepend) so DOM order is chronological — copy-paste then
-  // gives oldest→newest, matching the visual top-to-bottom reading order.
-  historyEl.append(item);
+function historyItem(sid) {
+  return historyEl.querySelector(`.history-item[data-sid="${sid}"]`);
+}
+
+// Creates or updates its history item; called in sid order.
+function fileInHistory(s) {
+  let item = historyItem(s.sid);
+  if (!item) {
+    item = document.createElement("div");
+    item.className = "history-item";
+    item.dataset.sid = String(s.sid);
+    item.innerHTML = '<div class="src"></div><div class="dst"></div>';
+    historyEl.append(item);
+  }
+  const [src, dst] = item.children;
+  if (src.textContent !== s.src.trim()) src.textContent = s.src.trim();
+  if (dst.textContent !== s.dst.trim()) dst.textContent = s.dst.trim();
+  dst.className = `dst ${s.revised}`;
   pinHistory();
 }
 
+// A later sentence changed this translation: tint it for a moment.
 function applyPrevRevision(sid, text) {
   const s = sentences.get(sid);
-  const before = s ? s.dst : "(unknown)";
-  if (s) s.dst = text;
-  console.log(
-    `[prev_revised] sid=${sid}\n  before: ${before}\n  after:  ${text}`
-  );
-  // Where does this sid live? Three possibilities, in order of likelihood:
-  // (1) PREV zone — most common (paired-translation revises the most
-  //     recently finalized sentence, which is exactly what's in PREV).
-  // (2) HISTORY list — if the sentence has already been pushed out of
-  //     PREV by a newer sentence finalizing.
-  // (3) Still in CURRENT zone — rare but possible if the revision races
-  //     ahead of translation_done.
-  renderFlow();
-  const flowDst = flowItems.get(sid)?.querySelector(".translation");
-  if (flowOpen && flowDst) flashRevised(flowDst);
-  if (prevSlotSid === sid) {
-    prevTranslationEl.textContent = text.trim();
-    flashRevised(prevTranslationEl);
-    return;
-  }
-  const item = historyEl.querySelector(`.history-item[data-sid="${sid}"]`);
-  if (item) {
-    const dstEl = item.querySelector(".dst");
-    if (dstEl) {
-      dstEl.textContent = text.trim();
-      pinHistory();
-      flashRevised(dstEl);
-    }
-    return;
-  }
-  // Fall through: still in CURRENT — re-render picks up s.dst.
-  render();
+  console.log(`[prev_revised] sid=${sid}\n  before: ${s ? s.dst : "(unknown)"}\n  after:  ${text}`);
+  if (!s) return;
+  s.dst = text;
+  const tint = (look) => { s.revised = look; render(); };
+  tint("revised");
+  setTimeout(() => {
+    tint("revised-faded");
+    setTimeout(() => tint(""), 4000);
+  }, 1500);
 }
 
 async function acquireStream(source) {
@@ -1440,8 +1354,8 @@ function connect() {
         // revises itself mid-segment (DashScope qwen3-asr-flash-realtime).
         // Overwrite src wholesale instead of appending.
         gotTranscript = true;
-        const s = getOrCreate(msg.sid);
-        s.src = msg.text;
+        if (msg.text) getOrCreate(msg.sid).src = msg.text;
+        else dropSentence(msg.sid);
         render();
         break;
       }
@@ -1511,9 +1425,6 @@ function connect() {
           translationsDone++;
           translationsPending = Math.max(0, translationsPending - 1);
           updateBadges();
-          // Promote finished sentences to PREV in sid order (with slide-in
-          // animation); the old PREV gets pushed to history.
-          promoteReady();
           render();
         }
         break;
@@ -1599,24 +1510,15 @@ function connect() {
 // Move on-screen sentences into history and drop their state: each
 // connection restarts sids at 0, so stale entries would catch new sentences.
 function retireSentences() {
-  const onScreen = [...sentences.values()]
-    .filter((s) => !s.archived && (s.sid === prevSlotSid || s.src.trim()))
-    .sort((a, b) => a.sid - b.sid);
-  for (const s of onScreen) appendToHistory(s);
-  prevCardEl.hidden = true;
-  prevCardEl.classList.remove("entering");
-  prevTranscriptEl.textContent = "";
-  prevTranslationEl.textContent = "";
-  prevSlotSid = null;
+  const all = [...sentences.values()].filter((s) => s.src.trim()).sort((a, b) => a.sid - b.sid);
+  for (const s of all) fileInHistory(s);
   sentences.clear();
   retireFlow();
   for (const item of historyEl.querySelectorAll(".history-item[data-sid]")) {
     item.removeAttribute("data-sid");
+    item.children[1].className = "dst";
   }
-  transcriptEl.textContent = "";
-  translationEl.textContent = "";
-  latestEl.textContent = "";
-  latestEl.hidden = true;
+  render();
 }
 
 async function stop() {
@@ -1680,15 +1582,7 @@ clearBtn.addEventListener("click", () => {
   historyFollow = true;
   sentences.clear();
   clearFlow();
-  transcriptEl.textContent = "";
-  translationEl.textContent = "";
-  latestEl.textContent = "";
-  latestEl.hidden = true;
-  prevTranscriptEl.textContent = "";
-  prevTranslationEl.textContent = "";
-  prevCardEl.hidden = true;
-  prevCardEl.classList.remove("entering");
-  prevSlotSid = null;
+  render();
   renderWelcome();
 });
 
@@ -1748,7 +1642,7 @@ async function openPip() {
   win.document.title = "LiveSub";
   pipWindow = win;
   syncPipBody();
-  // The two-zone stack leaves the page; the window gets the one-card flow,
+  // The caption rows leave the page; the window gets the one-card flow,
   // starting with the last few sentences.
   captionStackEl.remove();
   win.document.body.append(flowEl);
